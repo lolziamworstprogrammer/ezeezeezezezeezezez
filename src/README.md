@@ -1,19 +1,35 @@
 # StockZero source layout
 
-`engine.cpp` is the single translation-unit entry point. It includes the `.inc` modules below in dependency order, so the normal build still compiles the complete engine into one executable without requiring a multi-file linker command.
+StockZero is maintained as `.cpp` / `.h` module pairs and then amalgamated
+into one standalone `engine.cpp` for easy distribution and the existing
+single-file build workflow.
 
-- `core/types_attacks.inc` — shared types, bitboards, attack tables, Zobrist tables.
-- `nnue/nnue_halfkp.inc` — HalfKP NNUE loader, accumulator operations, and evaluator; also includes the optional NNUE backends.
-- `position/position_movegen.inc` — position/state representation, make/undo, legality, and move generation.
-- `core/transposition.inc` — transposition table, limits, and shared search configuration.
-- `search/search.inc` — PVS/alpha-beta search, move ordering, histories, threads, and root search.
-- `search/mcts.inc` — MCTS nodes, expansion, selection, simulations, and root integration.
-- `uci/uci.inc` — tuning, NNUE selection/loading, UCI commands, benchmark helpers.
+## Modules
 
-Keep definitions in these fragments in their existing include order. They are intentionally `.inc` files rather than separately compiled `.cpp` files: the engine currently shares many internal types and functions across modules, and textual inclusion preserves that layout while keeping `g++ ... engine.cpp` as the build entry point.
+- `core/types_attacks.cpp/.h` — shared types, bitboards, attack tables, and Zobrist data.
+- `nnue/nnue_halfkp.cpp/.h` — HalfKP NNUE loading, accumulator operations, and evaluation.
+- `position/position_movegen.cpp/.h` — position/state representation, make/undo, legality, and move generation.
+- `core/transposition.cpp/.h` — transposition table, search limits, and shared search configuration.
+- `search/search.cpp/.h` — PVS/alpha-beta search, move ordering, histories, threads, and root search.
+- `search/mcts.cpp/.h` — MCTS nodes, expansion, selection, simulations, and root integration.
+- `uci/uci.cpp/.h` — tuning, NNUE selection/loading, UCI commands, and benchmark helpers.
 
-Example build from the repository root:
+Supporting files:
+- `engine_preamble.h` — standard/platform includes and optional backend setup.
+- `main.cpp` — executable entry point.
+- `amalgamate.py` — embeds the modules into the root `engine.cpp`.
+
+## Generate and build
+
+From the repository root:
 
 ```sh
+python src/amalgamate.py
 g++ -O3 -march=native -std=c++17 -pthread engine.cpp -o engine
 ```
+
+The module implementations currently share internal engine types and globals.
+They are therefore source modules for the amalgamation step, not independent
+translation units yet. The matching headers mark module boundaries for future
+API extraction. The generated `engine.cpp` embeds every implementation in
+dependency order, so the executable still builds from one source file.
