@@ -332,8 +332,205 @@ struct Position
             if (st[sp - i].key == s.key) { if (i <= ply) return true; if (++cnt >= 2) return true; }
         return false;
     }
+    int evaluate_handcrafted() const {
+        // White-relative tapered evaluation. All scores use StockZero's internal
+        // units (PieceValue[PAWN] == PAWN_CP), matching the NNUE/UCI scale.
+        constexpr int PHASE_MAX = 256;
+        constexpr int INITIAL_NPM = 16604;
+        const int phase = std::clamp((npm(WHITE) + npm(BLACK)) * PHASE_MAX / INITIAL_NPM,
+            0, PHASE_MAX);
+        const U64 occupied = occ();
+        const U64 pawns[2] = { pieces(WHITE, PAWN), pieces(BLACK, PAWN) };
+        int mg = 0, eg = 0;
+
+        auto add = [&](int color, int mgValue, int egValue) {
+            const int sign = color == WHITE ? 1 : -1;
+            mg += sign * mgValue;
+            eg += sign * egValue;
+        };
+        auto center = [](int sq) {
+            const int f = sq & 7, r = sq >> 3;
+            return 14 - std::abs(2 * f - 7) - std::abs(2 * r - 7);
+        };
+
+        for (int color = 0; color < 2; ++color) {
+            const int sign = color == WHITE ? 1 : -1;
+            const int enemy = color ^ 1;
+            const int ownKing = king(color);
+            const int enemyKing = king(enemy);
+            const int kingFile = ownKing & 7;
+            const int kingRank = ownKing >> 3;
+
+            // Material and piece-square activity.
+            for (int pt = PAWN; pt <= QUEEN; ++pt) {
+                U64 piecesBB = pieces(color, pt);
+                while (piecesBB) {
+                    const int sq = pop_lsb(piecesBB);
+                    const int file = sq & 7;
+                    const int rank = color == WHITE ? (sq >> 3) : 7 - (sq >> 3);
+                    const int c = center(sq);
+                    const int value = PieceValue[pt];
+                    mg += sign * value;
+                    eg += sign * value;
+
+                    switch (pt) {
+                    case PAWN:
+                        add(color, rank * 3 + c, rank * 6 + c * 2);
+                        break;
+                    case KNIGHT:
+                        add(color, c * 5 - 18, c * 4 - 12);
+                        break;
+                    case BISHOP:
+                        add(color, c * 3 - 8, c * 3 - 6);
+                        break;
+                    case ROOK:
+                        add(color, (rank == 6 ? 18 : 0) + (rank >= 4 ? 4 : 0),
+                            (rank == 6 ? 12 : 0) + rank * 2);
+                        break;
+                    case QUEEN:
+                        add(color, c * 1 - 4, c * 2 - 8);
+                        break;
+                    }
+                }
+            }
+
+            // Pawn structure: doubled, isolated, connected and passed pawns.
+            int pawnsOnFile[8] = {};
+            for (int f = 0; f < 8; ++f)
+                pawnsOnFile[f] = popcount(pawns[color] & (0x0101010101010101ULL << f));
+
+            for (int f = 0; f < 8; ++f) {
+                if (pawnsOnFile[f] > 1)
+                    add(color, -13 * (pawnsOnFile[f] - 1), -19 * (pawnsOnFile[f] - 1));
+            }
+
+            U64 ownPawns = pawns[color];
+            while (ownPawns) {
+                const int sq = pop_lsb(ownPawns);
+                const int file = sq & 7;
+                const int rank = color == WHITE ? (sq >> 3) : 7 - (sq >> 3);
+                const U64 adjacentFiles =
+                    (file > 0 ? (0x0101010101010101ULL << (file - 1)) : 0) |
+                    (file < 7 ? (0x0101010101010101ULL << (file + 1)) : 0);
+
+                if (!(pawns[color] & adjacentFiles))
+                    add(color, -13, -18);
+
+                if (PawnAtt[enemy][sq] & pawns[color])
+                    add(color, 7, 10);
+
+                bool passed = true;
+                U64 enemyPawns = pawns[enemy] & (adjacentFiles | (0x0101010101010101ULL << file));
+                while (enemyPawns) {
+                    const int esq = pop_lsb(enemyPawns);
+                    const int erank = esq >> 3;
+                    const int srank = sq >> 3;
+                    if ((color == WHITE && erank > srank) ||
+                        (color == BLACK && erank < srank)) {
+                        passed = false;
+                        break;
+                    }
+                }
+                if (passed) {
+                    const int advance = rank;
+                    const int bonus = 5 + advance * advance * 2;
+                    const int ownDistance = std::max(std::abs(kingFile - file),
+                        std::abs(kingRank - (sq >> 3)));
+                    const int enemyDistance = std::max(std::abs((enemyKing & 7) - file),
+                        std::abs((enemyKing >> 3) - (sq >> 3)));
+                    add(color, bonus / 2,
+                        bonus + (ownDistance < enemyDistance ? 8 : 0)
+                            - (enemyDistance <= advance + 1 ? 6 : 0));
+                }
+            }
+
+            // Minor-piece and major-piece mobility.
+            int mobility = 0;
+            U64 bbPieces = pieces(color, KNIGHT);
+            while (bbPieces) {
+                const int sq = pop_lsb(bbPieces);
+                mobility += popcount(KnightAtt[sq] & ~byColor[color]);
+            }
+            bbPieces = pieces(color, BISHOP);
+            while (bbPieces) {
+                const int sq = pop_lsb(bbPieces);
+                mobility += popcount(bishop_att(sq, occupied) & ~byColor[color]);
+            }
+            bbPieces = pieces(color, ROOK);
+            while (bbPieces) {
+                const int sq = pop_lsb(bbPieces);
+                mobility += popcount(rook_att(sq, occupied) & ~byColor[color]);
+            }
+            bbPieces = pieces(color, QUEEN);
+            while (bbPieces) {
+                const int sq = pop_lsb(bbPieces);
+                mobility += popcount((bishop_att(sq, occupied) | rook_att(sq, occupied)) & ~byColor[color]);
+            }
+            add(color, mobility * 2, mobility);
+
+            // Bishop pair and rook files.
+            if (popcount(pieces(color, BISHOP)) >= 2)
+                add(color, 28, 36);
+
+            U64 rooks = pieces(color, ROOK);
+            while (rooks) {
+                const int sq = pop_lsb(rooks);
+                const U64 fileMask = 0x0101010101010101ULL << (sq & 7);
+                if (!(pawns[color] & fileMask))
+                    add(color, (pawns[enemy] & fileMask) ? 7 : 13,
+                        (pawns[enemy] & fileMask) ? 9 : 15);
+            }
+
+            // King shelter and enemy-piece pressure around the king.
+            U64 kingZone = KingAtt[ownKing] | bb(ownKing);
+            const int forward = color == WHITE ? 8 : -8;
+            for (int df = -1; df <= 1; ++df) {
+                const int f = kingFile + df;
+                const int r = kingRank + (forward > 0 ? 1 : -1);
+                if (f >= 0 && f < 8 && r >= 0 && r < 8 &&
+                    (pawns[color] & bb(r * 8 + f)))
+                    add(color, 10, 2);
+            }
+
+            int pressure = 0;
+            U64 attackers = pieces(enemy, PAWN);
+            while (attackers) {
+                const int sq = pop_lsb(attackers);
+                pressure += popcount(PawnAtt[enemy][sq] & kingZone) * 2;
+            }
+            attackers = pieces(enemy, KNIGHT);
+            while (attackers) {
+                const int sq = pop_lsb(attackers);
+                pressure += popcount(KnightAtt[sq] & kingZone) * 3;
+            }
+            attackers = pieces(enemy, BISHOP);
+            while (attackers) {
+                const int sq = pop_lsb(attackers);
+                pressure += popcount(bishop_att(sq, occupied) & kingZone) * 2;
+            }
+            attackers = pieces(enemy, ROOK);
+            while (attackers) {
+                const int sq = pop_lsb(attackers);
+                pressure += popcount(rook_att(sq, occupied) & kingZone) * 2;
+            }
+            attackers = pieces(enemy, QUEEN);
+            while (attackers) {
+                const int sq = pop_lsb(attackers);
+                pressure += popcount((bishop_att(sq, occupied) | rook_att(sq, occupied)) & kingZone);
+            }
+            add(color, -std::min(pressure * 2, 100), 0);
+
+            // Centralize the king as material disappears.
+            const int kingCenter = center(ownKing);
+            add(color, -kingCenter * 2, kingCenter * 5);
+        }
+
+        return (mg * phase + eg * (PHASE_MAX - phase)) / PHASE_MAX;
+    }
+
     int evaluate() const {
         const StateInfo& s = st[sp];
+        const bool hasNNUE = NNUE::loaded || nnue16_is_loaded() || nnue_sf161_is_loaded();
         int v;
 
         if (NNUE::loaded)
@@ -342,65 +539,18 @@ struct Position
             v = nnue16_eval(*this);
         else if (nnue_sf161_is_loaded())
             v = nnue_sf161_eval(*this);
-        else {
-            v = 0;
-            for (int pt = PAWN; pt <= QUEEN; pt++)
-                v += PieceValue[pt] *
-                (popcount(pieces(side, pt)) -
-                    popcount(pieces(side ^ 1, pt)));
+        else
+            v = evaluate_handcrafted();
+
+        // Conservative 90/10 blend: NNUE remains the primary evaluator while
+        // HCE supplies a small, interpretable positional correction. Both use
+        // StockZero's PAWN_CP-based internal score units.
+        if (hasNNUE) {
+            const int hce = evaluate_handcrafted();
+            v = (v * 9 + hce) / 10;
         }
 
-        // Cheap tapered endgame terms. Build enemy-pawn file extents once per
-        // side, avoiding the old pawn-vs-pawn nested scan at every search node.
-        const int totalNpm = npm(WHITE) + npm(BLACK);
-        const int egScale = std::clamp((7000 - totalNpm) * 256 / 5000, 0, 256);
-        if (egScale > 0) {
-            int egBonus = 0;
-            for (int c = 0; c < 2; ++c) {
-                const int sign = c == side ? 1 : -1;
-                const int ownKing = king(c), enemyKing = king(c ^ 1);
-                const int kf = ownKing & 7, kr = ownKing >> 3;
-                const int centerDist = std::abs(2 * kf - 7) + std::abs(2 * kr - 7);
-                egBonus += sign * (14 - centerDist) * 2;
-
-                int enemyExtreme[8];
-                for (int f = 0; f < 8; ++f)
-                    enemyExtreme[f] = c == WHITE ? -1 : 8;
-                U64 enemyPawns = pieces(c ^ 1, PAWN);
-                while (enemyPawns) {
-                    const int esq = pop_lsb(enemyPawns);
-                    const int ef = esq & 7, er = esq >> 3;
-                    if (c == WHITE) enemyExtreme[ef] = std::max(enemyExtreme[ef], er);
-                    else            enemyExtreme[ef] = std::min(enemyExtreme[ef], er);
-                }
-
-                U64 pawns = pieces(c, PAWN);
-                while (pawns) {
-                    const int sq = pop_lsb(pawns);
-                    const int f = sq & 7, r = sq >> 3;
-                    bool passed = true;
-                    for (int ef = std::max(0, f - 1); ef <= std::min(7, f + 1); ++ef) {
-                        if (c == WHITE ? enemyExtreme[ef] > r : enemyExtreme[ef] < r) {
-                            passed = false;
-                            break;
-                        }
-                    }
-                    if (!passed) continue;
-
-                    const int advance = c == WHITE ? r : 7 - r;
-                    const int enemyKingDistance = std::max(std::abs((enemyKing & 7) - f),
-                        std::abs((enemyKing >> 3) - r));
-                    const int ownKingDistance = std::max(std::abs(kf - f), std::abs(kr - r));
-                    const int bonus = 5 + advance * advance * 2;
-                    egBonus += sign * (bonus + 3 * (ownKingDistance < enemyKingDistance)
-                        - 2 * (enemyKingDistance <= advance + 1));
-                }
-            }
-            v += (egBonus * egScale) / 256;
-        }
-
-        int correction = correctionHistory[side][s.key & 16383];
-
+        const int correction = correctionHistory[side][s.key & 16383];
         v += correction / 64;
         v = v * (200 - s.rule50) / 200;
 
