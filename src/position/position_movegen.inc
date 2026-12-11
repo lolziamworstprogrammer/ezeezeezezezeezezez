@@ -410,12 +410,12 @@ struct Position
 // EXPERIMENTAL: ported from Stockfish's dev-era source with no reference implementation to diff against; verified only on
 // a handful of material-imbalance positions (correct sign and roughly right magnitude), not on real games. No incremental
 // accumulator update yet -- it recomputes both perspectives from scratch on every call, so it is much slower than the old net.
-#include "nnue16.hpp"
+#include "../../nnue16.hpp"
 // Stockfish 16.1 "big" net format (nn-b1a57edbea57.nnue): simpler than v16 (one feature set, no threats/pairs), and
 // unlike the v16 net above, byte-exact VERIFIED against the real file (every section boundary located directly in the
 // data -- see the comment at the top of nnue_sf161.hpp). Reuses NNUE16's king-bucket/orientation tables, so it must be
 // included after nnue16.hpp.
-#include "nnue_sf161.hpp"
+#include "../../nnue_sf161.hpp"
 bool nnue16_is_loaded() { return NNUE16::loaded; }
 int nnue16_eval(const Position& p) { return NNUE16::evaluate(p); }
 bool nnue_sf161_is_loaded() { return NNUE_SF161Big.loaded || NNUE_SF161Small.loaded; }
