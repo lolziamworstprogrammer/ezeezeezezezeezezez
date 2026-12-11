@@ -19,10 +19,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstddef>
+#include <deque>
 #if defined(__AVX2__)
 #include <immintrin.h>
 #endif
-#ifdef _WIN32d
+#ifdef _WIN32
 #include <malloc.h>
 #endif
 #include <fstream>
@@ -231,6 +232,34 @@ namespace NNUE {
             _mm256_storeu_si256((__m256i*)(acc + j), _mm256_sub_epi16(_mm256_loadu_si256((const __m256i*)(acc + j)), _mm256_loadu_si256((const __m256i*)(w + j))));
 #else
         for (int j = 0; j < H; j++) acc[j] -= w[j];
+#endif
+    }
+
+    inline void update(int16_t* acc, const int* rem, int nr,
+        const int* add, int na) {
+        const int16_t* subW[2] = { nullptr, nullptr };
+        const int16_t* addW[2] = { nullptr, nullptr };
+        for (int i = 0; i < nr; ++i)
+            subW[i] = &ftW[(size_t)rem[i] * H];
+        for (int i = 0; i < na; ++i)
+            addW[i] = &ftW[(size_t)add[i] * H];
+
+#if defined(__AVX2__)
+        for (int j = 0; j < H; j += 16) {
+            __m256i v = _mm256_loadu_si256((const __m256i*)(acc + j));
+            for (int i = 0; i < nr; ++i)
+                v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(subW[i] + j)));
+            for (int i = 0; i < na; ++i)
+                v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(addW[i] + j)));
+            _mm256_storeu_si256((__m256i*)(acc + j), v);
+        }
+#else
+        for (int j = 0; j < H; ++j) {
+            int v = acc[j];
+            for (int i = 0; i < nr; ++i) v -= subW[i][j];
+            for (int i = 0; i < na; ++i) v += addW[i][j];
+            acc[j] = (int16_t)v;
+        }
 #endif
     }
 
@@ -455,8 +484,12 @@ struct Position
                 if (ptype(pc) == KING && pcolor(pc) == p) { refresh(n, p); continue; }
                 memcpy(n.acc[p], o.acc[p], sizeof n.acc[p]);
                 int ks = king(p);
-                for (int i = 0; i < nr; i++) NNUE::sub(n.acc[p], NNUE::index(p, ks, rem[i][0], rem[i][1]));
-                for (int i = 0; i < na; i++) NNUE::add(n.acc[p], NNUE::index(p, ks, add[i][0], add[i][1]));
+                int remIdx[2], addIdx[2];
+                for (int i = 0; i < nr; ++i)
+                    remIdx[i] = NNUE::index(p, ks, rem[i][0], rem[i][1]);
+                for (int i = 0; i < na; ++i)
+                    addIdx[i] = NNUE::index(p, ks, add[i][0], add[i][1]);
+                NNUE::update(n.acc[p], remIdx, nr, addIdx, na);
             }
         }
     }
@@ -1816,7 +1849,7 @@ struct MCTSNode {
     float prior = 1.0f;
     bool expanded = false;
     std::vector<std::pair<Move, float>> unexpanded;
-    std::vector<std::unique_ptr<MCTSNode>> children;
+    std::vector<MCTSNode*> children;
 };
 
 static float mcts_move_weight(const Position& p, Move m) {
@@ -2049,9 +2082,11 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
     root.side = rootSide;
     Position sim(1024);
     sim.copy_from(rootPos);
+    std::deque<MCTSNode> nodeArena;
 
-    // Dedicated worker for shallow PVS prior searches.
-    auto leafWorker = std::make_unique<Thread>(1);
+    // Keep the MCTS helper worker alive across searches instead of allocating
+    // and destroying its large history tables on every move.
+    static std::unique_ptr<Thread> leafWorker = std::make_unique<Thread>(1);
 
     // Start the clock before root PVS-prior generation. Those searches are
     // part of MCTS work and must consume the same budget as simulations.
@@ -2071,7 +2106,6 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
     for (int it = 0; it < simulations; ++it) {
         if (Stop.load(std::memory_order_relaxed)) break;
         if (timeLimited && now_ms() >= deadline) break;
-        sim.copy_from(rootPos);
         MCTSNode* node = &root;
         int ply = 0;
 
@@ -2080,8 +2114,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
             const double rootN = std::sqrt((double)std::max(1, node->visits));
             MCTSNode* best = nullptr;
             double bestScore = -1e100;
-            for (auto& childPtr : node->children) {
-                MCTSNode* child = childPtr.get();
+            for (MCTSNode* child : node->children) {
                 double q = child->visits ? child->valueSum / child->visits : 0.0;
                 double u = 1.35 * child->prior * rootN / (1.0 + child->visits);
                 double score = sign * q + u;
@@ -2126,13 +2159,13 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
                 node->unexpanded.pop_back();
                 sim.do_move(m);
                 ++ply;
-                auto child = std::make_unique<MCTSNode>();
-                child->parent = node;
-                child->move = m;
-                child->side = sim.side;
-                child->prior = prior;
-                MCTSNode* childRaw = child.get();
-                node->children.emplace_back(std::move(child));
+                nodeArena.emplace_back();
+                MCTSNode* childRaw = &nodeArena.back();
+                childRaw->parent = node;
+                childRaw->move = m;
+                childRaw->side = sim.side;
+                childRaw->prior = prior;
+                node->children.emplace_back(childRaw);
                 node = childRaw;
                 value = mcts_leaf_value(*leafWorker, sim, rootSide, ply, 3);
             }
@@ -2143,6 +2176,11 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
             cur->valueSum += value;
         }
         ++completed;
+
+        // Undo every move made during this simulation. Position::undo_move()
+        // restores board, side-to-move, and the prior NNUE accumulator state.
+        for (int undo = 0; undo < ply; ++undo)
+            sim.undo_move();
     }
 
     if (root.children.empty()) return;
