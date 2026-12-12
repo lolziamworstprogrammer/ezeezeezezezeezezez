@@ -33,9 +33,8 @@ static float mcts_pvs_prior(
     Move move,
     int depth = 3
 ) {
-    // Root priors are only a guide for PUCT. A separate depth-3 search for
-    // every legal root move duplicates work before the real PVS search.
-    // Use one incremental NNUE evaluation after the candidate move instead.
+    // Root priors are only a guide for PUCT. Use one incremental NNUE
+    // evaluation after the candidate move; PVS remains the final verifier.
     (void)worker;
     (void)depth;
     Position child(128);
@@ -44,52 +43,6 @@ static float mcts_pvs_prior(
     const double cp = (double)child.evaluate() * 100.0 / PAWN_CP;
     return (float)(pos.side == child.side ? cp : -cp);
 }
-
-static void mcts_expand(MCTSNode& node, Position& pos, bool root,
-    const std::vector<RootMove>& rootMoves) {
-
-    node.expanded = true;
-    std::vector<std::pair<Move, float>> moves;
-
-    if (root) {
-        moves.reserve(rootMoves.size());
-
-        for (const RootMove& rm : rootMoves) {
-            float w = std::exp(std::clamp(
-                mcts_move_weight(pos, rm.move), -2.0f, 3.0f));
-
-            moves.emplace_back(rm.move, w);
-        }
-    }
-    else {
-        Move ml[256];
-        int n = pos.gen(ml, GEN_ALL);
-        moves.reserve(n);
-
-        for (int i = 0; i < n; ++i) {
-            if (!pos.legal(ml[i]))
-                continue;
-
-            float w = std::exp(std::clamp(
-                mcts_move_weight(pos, ml[i]), -2.0f, 3.0f));
-
-            moves.emplace_back(ml[i], w);
-        }
-    }
-
-    float total = 0.0f;
-    for (const auto& x : moves)
-        total += x.second;
-
-    if (total > 0.0f) {
-        for (auto& x : moves)
-            x.second /= total;
-    }
-
-    node.unexpanded = std::move(moves);
-}
-
-
 
 static void mcts_expand(
     MCTSNode& node,
@@ -110,7 +63,7 @@ static void mcts_expand(
 
         double maxScore = -1e100;
 
-        // Run an independent shallow PVS search for every root move.
+        // Score each root move with a cheap child-position NNUE evaluation.
         for (const RootMove& rm : rootMoves) {
             double score = mcts_pvs_prior(
                 worker, pos, rm.move, 3
@@ -124,7 +77,7 @@ static void mcts_expand(
             maxScore = std::max(maxScore, score);
         }
 
-        // Convert PVS scores into normalized softmax priors.
+        // Convert the NNUE scores into normalized softmax priors.
         double total = 0.0;
 
         for (size_t i = 0; i < scores.size(); ++i) {
@@ -352,7 +305,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
         return visits(a.move) > visits(b.move);
         });
     if (!QuietSearchOutput)
-        printf("info string StockZero PUCT: %d/%d simulations, PVS derived stuff idk; depth3 PVS priors, PVS will verify   SKIBIDI TOILET\n", completed, simulations);
+        printf("info string StockZero PUCT: %d/%d simulations, NNUE-guided priors, PVS verifies root moves\n", completed, simulations);
 }
 
 // ----------------------------------------------------------------------------
