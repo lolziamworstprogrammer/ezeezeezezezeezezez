@@ -388,6 +388,15 @@ int MovePicker::quiet_score(Move m) const {
 
     return s;
 }
+static bool has_legal_move(const Position& pos) {
+    Move moves[256];
+    const int n = pos.gen(moves, GEN_ALL);
+    for (int i = 0; i < n; ++i)
+        if (pos.legal(moves[i]))
+            return true;
+    return false;
+}
+
 Move MovePicker::next(bool skipQuiets) {
     for (;;) switch (stage) {
     case TT:
@@ -589,8 +598,11 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
     if (pos.is_draw(ply)) return 0;
     bool inCheck = pos.in_check();
     if (ply >= MAX_PLY) {
-        if (!inCheck) ++qsEvals;
-        return inCheck ? 0 : pos.evaluate();
+        if (!has_legal_move(pos))
+            return inCheck ? -MATE + ply : 0;
+        if (inCheck) return 0;
+        ++qsEvals;
+        return pos.evaluate();
     }
 
     TTData tt; U64 key = pos.key();
@@ -610,7 +622,11 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
         else { ++qsEvals; ev = pos.evaluate(); }
         best = ev;
         if (hit && tt.score != NONE && !(tt.bound == B_NONE) && ((tt.score > ev && (tt.bound & B_LOWER)) || (tt.score < ev && (tt.bound & B_UPPER)))) best = tt.score;
-        if (best >= beta) { if (!hit) TT.store(tte, key, best, ev, 0, B_LOWER, false, 0, ply); return best; }
+        if (best >= beta) {
+            if (!has_legal_move(pos)) return 0;
+            if (!hit) TT.store(tte, key, best, ev, 0, B_LOWER, false, 0, ply);
+            return best;
+        }
         if (best > alpha) alpha = best;
         futBase = ev + 200;
     }
@@ -648,19 +664,8 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
     // Qsearch only generates captures outside check. If none are legal, test
     // quiet moves before accepting stand-pat: a stalemate is a draw, not an
     // ordinary static evaluation.
-    if (!inCheck && !moves) {
-        Move allMoves[256];
-        const int n = pos.gen(allMoves, GEN_ALL);
-        bool hasLegalMove = false;
-        for (int i = 0; i < n; ++i) {
-            if (pos.legal(allMoves[i])) {
-                hasLegalMove = true;
-                break;
-            }
-        }
-        if (!hasLegalMove)
-            return 0;
-    }
+    if (!inCheck && !moves && !has_legal_move(pos))
+        return 0;
     TT.store(tte, key, best, NONE, 0, best >= beta ? B_LOWER : (PV && bestMove) ? B_EXACT : B_UPPER, false, bestMove, ply);
     return best;
 }
@@ -677,7 +682,11 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
     bool inCheck = pos.in_check();
     if (!root) {
         if (pos.is_draw(ply)) return 0;
-        if (ply >= MAX_PLY) return inCheck ? 0 : pos.evaluate();
+        if (ply >= MAX_PLY) {
+            if (!has_legal_move(pos))
+                return inCheck ? -MATE + ply : 0;
+            return inCheck ? 0 : pos.evaluate();
+        }
         alpha = std::max(alpha, -MATE + ply); beta = std::min(beta, MATE - ply - 1);
         if (alpha >= beta) return alpha;
     }
