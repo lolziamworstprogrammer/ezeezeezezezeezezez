@@ -774,7 +774,8 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         int r0 = LMR[std::min(depth, 63)][std::min(moveCount, 63)];
         int histScore = quiet ? hist[us][f][t] + (ply >= 1 && ss[ply - 1].cur && ss[ply - 1].cur != NULLMV ? ss[ply - 1].cont[pc][t] : 0) : 0;
 
-        if (!root && best > -TBWIN_IN_MAX && pos.has_nonpawn(us)) {
+        // Never prune legal evasions: a quiet or losing-looking move may be the only way out of check.
+        if (!root && !inCheck && best > -TBWIN_IN_MAX && pos.has_nonpawn(us)) {
             int lmrDepth = std::max(newDepth - r0 + (improving ? 0 : 0), 0);
             if (skipQuiets && quiet) continue;
             if (!capture && !givesCheck) {
