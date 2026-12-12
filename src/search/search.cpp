@@ -199,6 +199,10 @@ static int choose_mcts_budget(
     strategicWeight = std::max(strategicWeight,
         std::min(0.30, endgameWeight * f.quietOptions));
 
+    // Carry root-evaluation uncertainty into simulation allocation.
+    strategicWeight *= 1.0 + 0.20 * EvalInstability;
+    strategicWeight = std::clamp(strategicWeight, 0.0, 1.0);
+
     double tacticalWeight = std::clamp(
         1.0 - 0.85 * f.tacticalRisk,
         0.0, 1.0
@@ -781,6 +785,24 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         ss[ply].cur = m; ss[ply].cont = cont[pc][t];
         PREFETCH(&TT.at(pos.key_after(m)));
         pos.do_move(m);
+
+        // Conservative threat extension: verify quiet moves that create a
+        // clean attack on an enemy queen or rook. Limit checks to early moves
+        // at meaningful depth to keep the added work bounded.
+        int childDepth = newDepth;
+        if (!root && !inCheck && quiet && !givesCheck && ext == 0
+            && depth >= 6 && moveCount <= 4) {
+            U64 majorTargets = pos.pieces(us ^ 1, QUEEN) | pos.pieces(us ^ 1, ROOK);
+            while (majorTargets) {
+                int target = pop_lsb(majorTargets);
+                if (pos.attacked_by(target, us) &&
+                    !pos.attacked_by(target, us ^ 1)) {
+                    childDepth++;
+                    break;
+                }
+            }
+        }
+
         Value v;
         if (depth >= 2 && moveCount > 1 + (root ? 1 : 0) && (!capture || !ttPv)) {
             int r = r0;
@@ -817,13 +839,13 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
             // Keep reductions within safe bounds
             r = std::clamp(r, 0, std::max(0, newDepth - 1));
 
-            int d = newDepth - r;
+            int d = childDepth - r;
             v = -search<false>(-alpha - 1, -alpha, d, ply + 1, true);
-            if (v > alpha && d < newDepth) v = -search<false>(-alpha - 1, -alpha, newDepth, ply + 1, !cutNode);
+            if (v > alpha && d < newDepth) v = -search<false>(-alpha - 1, -alpha, childDepth, ply + 1, !cutNode);
         }
-        else if (!PV || moveCount > 1) v = -search<false>(-alpha - 1, -alpha, newDepth, ply + 1, !cutNode);
+        else if (!PV || moveCount > 1) v = -search<false>(-alpha - 1, -alpha, childDepth, ply + 1, !cutNode);
         else v = alpha + 1;
-        if (PV && (moveCount == 1 || v > alpha)) v = -search<true>(-beta, -alpha, newDepth, ply + 1, false);
+        if (PV && (moveCount == 1 || v > alpha)) v = -search<true>(-beta, -alpha, childDepth, ply + 1, false);
         pos.undo_move();
         if (Stop.load(std::memory_order_relaxed)) return 0;
 
