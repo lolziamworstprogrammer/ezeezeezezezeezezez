@@ -220,6 +220,8 @@ struct Thread {
     int id;
     Position pos;
     std::atomic<U64> nodes{ 0 };
+    // Keep the recursive hot path thread-local; publish in 1024-node batches.
+    U64 localNodes = 0;
     // Per-iteration search-order diagnostics; thread-local to avoid hot-loop atomics.
     U64 diagSearchNodes = 0, diagMovesSearched = 0;
     U64 diagBetaCutoffs = 0, diagFirstMoveCutoffs = 0, diagTTMoveCutoffs = 0;
@@ -248,6 +250,19 @@ struct Thread {
     static void upd(int16_t& h, int bonus) { int v = h; v += bonus - v * std::abs(bonus) / 16384; h = (int16_t)v; }
 
     void check_limits();
+    void count_node() {
+        if ((++localNodes & 1023) == 0) {
+            nodes.fetch_add(1024, std::memory_order_relaxed);
+            check_limits();
+        }
+    }
+    void flush_nodes() {
+        const U64 remainder = localNodes & 1023;
+        if (remainder) {
+            nodes.fetch_add(remainder, std::memory_order_relaxed);
+            localNodes -= remainder;
+        }
+    }
     template <bool PV> Value search(Value alpha, Value beta, int depth, int ply, bool cutNode);
     template <bool PV> Value qsearch(Value alpha, Value beta, int ply);
     void iterate();
@@ -592,7 +607,7 @@ void Thread::update_stats(Move best, int depth, int ply, Move* quiets, int nq, M
 template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
     if (!QuietSearchOutput) ++qsNodes;
     pvl[ply] = ply;
-    if ((nodes.fetch_add(1, std::memory_order_relaxed) & 1023) == 0) check_limits();
+    count_node();
     if (Stop.load(std::memory_order_relaxed)) return 0;
     if (PV) selDepth = std::max(selDepth, ply + 1);
     if (pos.is_draw(ply)) return 0;
@@ -675,7 +690,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
     if (depth <= 0) return qsearch<PV>(alpha, beta, ply);
     if (!QuietSearchOutput) ++diagSearchNodes;
     pvl[ply] = ply;
-    if ((nodes.fetch_add(1, std::memory_order_relaxed) & 1023) == 0) check_limits();
+    count_node();
     if (Stop.load(std::memory_order_relaxed)) return 0;
     if (PV) selDepth = std::max(selDepth, ply + 1);
     const int us = pos.side;
@@ -1023,6 +1038,7 @@ void Thread::iterate() {
             }
         }
     }
+    flush_nodes();
 }
 
 // ----------------------------------------------------------------------------
