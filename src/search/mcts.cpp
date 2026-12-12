@@ -32,17 +32,27 @@ static float mcts_pvs_prior(
     Thread& worker,
     const Position& pos,
     Move move,
-    int depth = 3
+    int depth = 2
 ) {
-    // Root priors are only a guide for PUCT. Use one incremental NNUE
-    // evaluation after the candidate move; PVS remains the final verifier.
-    (void)worker;
-    (void)depth;
-    Position child(128);
-    child.copy_from(pos);
-    child.do_move(move);
-    const double cp = (double)child.evaluate() * 100.0 / PAWN_CP;
-    return (float)(pos.side == child.side ? cp : -cp);
+    // Run a genuine shallow alpha-beta/PVS search from the child position.
+    // The returned score is converted back to the root side's perspective.
+    worker.pos.copy_from(pos);
+    worker.pos.do_move(move);
+
+    for (auto& frame : worker.stackArr) {
+        frame = Stack();
+        frame.cont = &worker.cont[0][0][0];
+    }
+    worker.pvIdx = 0;
+    worker.nmpMinPly = 0;
+    worker.selDepth = 0;
+
+    const Value childScore =
+        worker.search<false>(-INF, INF, depth, 1, false);
+    const double rootScore =
+        -(double)childScore * 100.0 / PAWN_CP;
+
+    return (float)rootScore;
 }
 
 static void mcts_expand(
@@ -64,7 +74,7 @@ static void mcts_expand(
 
         double maxScore = -1e100;
 
-        // Score each root move with a cheap child-position NNUE evaluation.
+        // Score each root move with a bounded shallow PVS search.
         for (const RootMove& rm : rootMoves) {
             double score = mcts_pvs_prior(
                 worker, pos, rm.move, 3
@@ -315,7 +325,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
         return visits(a.move) > visits(b.move);
         });
     if (!QuietSearchOutput)
-        printf("info string StockZero PUCT: %d/%d simulations, NNUE-guided priors, PVS verifies root moves\n", completed, simulations);
+        printf("info string StockZero PUCT: %d/%d simulations, shallow-PVS root priors\n", completed, simulations);
 }
 
 // ----------------------------------------------------------------------------
