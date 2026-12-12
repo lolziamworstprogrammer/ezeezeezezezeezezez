@@ -368,15 +368,48 @@ void uci_loop() {
         else if (tok == "eval") printf("info string eval (side to move) = %d cp\n", RootPos.evaluate() * 100 / PAWN_CP);
         else if (tok == "perft") { int d = 1; is >> d; i64 t0 = now_ms(); U64 n = perft(RootPos, d); i64 el = std::max<i64>(1, now_ms() - t0); printf("nodes %llu time %lld nps %lld\n", (unsigned long long)n, (long long)el, (long long)(n * 1000 / el)); }
         else if (tok == "bench") {
-            int d = 8; is >> d; U64 total = 0; i64 t0 = now_ms();
+            int d = 8; is >> d;
+            U64 total = 0;
+            i64 t0 = now_ms();
             wait_search();
+
+            // A bench run should measure alpha-beta itself, not root MCTS startup.
+            const bool oldMCTS = OptUseMCTS;
+            const bool oldQuiet = QuietSearchOutput;
+            OptUseMCTS = false;
+            QuietSearchOutput = true;
+
+            int positionIndex = 0;
             for (const char* fen : BENCH_FENS) {
-                RootPos.set_fen(fen); TT.clear(); for (auto& t : Threads) t->clear_history();
-                LIM = Limits(); LIM.depth = d; Pondering = false;
-                start_search(); total += total_nodes();
+                ++positionIndex;
+                RootPos.set_fen(fen);
+                TT.clear();
+                for (auto& t : Threads) t->clear_history();
+
+                LIM = Limits();
+                LIM.depth = std::clamp(d, 1, MAX_PLY - 2);
+                Pondering = false;
+
+                const i64 positionStart = now_ms();
+                start_search();
+                const i64 positionMs = std::max<i64>(1, now_ms() - positionStart);
+                const U64 positionNodes = total_nodes();
+                total += positionNodes;
+
+                printf("bench position %d: %llu nodes, %lld ms, %lld nps\n",
+                    positionIndex,
+                    (unsigned long long)positionNodes,
+                    (long long)positionMs,
+                    (long long)(positionNodes * 1000 / positionMs));
             }
-            i64 el = std::max<i64>(1, now_ms() - t0);
-            printf("\n===========================\nTotal time (ms) : %lld\nNodes searched  : %llu\nNodes/second    : %lld\n", (long long)el, (unsigned long long)total, (long long)(total * 1000 / el));
+
+            OptUseMCTS = oldMCTS;
+            QuietSearchOutput = oldQuiet;
+
+            const i64 elapsed = std::max<i64>(1, now_ms() - t0);
+            printf("\n===========================\nAlpha-beta depth : %d\nMCTS             : disabled for benchmark\nTotal time (ms)  : %lld\nNodes searched   : %llu\nNodes/second     : %lld\n",
+                d, (long long)elapsed, (unsigned long long)total,
+                (long long)(total * 1000 / elapsed));
         }
         fflush(stdout);
         tok.clear();
