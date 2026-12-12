@@ -227,7 +227,8 @@ struct Thread {
     U64 qsNodes = 0, qsEvals = 0, qsTTHits = 0, qsTTCutoffs = 0;
     U64 qsDeltaPrunes = 0, qsSEEPrunes = 0, qsIllegalMoves = 0;
     U64 qsMovesSearched = 0, qsCheckEvasions = 0;
-    int rootDepth = 0, completedDepth = 0, selDepth = 0, pvIdx = 0;
+    int rootDepth = 0, selDepth = 0, pvIdx = 0;
+    std::atomic<int> completedDepth{ 0 };
     std::vector<RootMove> rootMoves;
     int16_t hist[2][64][64];
     int16_t capHist[16][64][7];
@@ -355,10 +356,19 @@ int capture_history_score(
     return th.capHist[piece][to][capturedPiece];
 }
 void update_correction_history(int side, U64 key, int bonus) {
-    int& h = correctionHistory[side][key & 16383];
-
-    h += bonus - h * std::abs(bonus) / 1024;
-    h = std::clamp(h, -1024, 1024);
+    std::atomic<int>& h = correctionHistory[side][key & 16383];
+    int old = h.load(std::memory_order_relaxed);
+    for (;;) {
+        const int next = std::clamp(
+            old + bonus - old * std::abs(bonus) / 1024,
+            -1024, 1024
+        );
+        if (h.compare_exchange_weak(
+                old, next,
+                std::memory_order_relaxed,
+                std::memory_order_relaxed))
+            break;
+    }
 }
 int MovePicker::quiet_score(Move m) const {
     int f = mfrom(m);
@@ -378,6 +388,15 @@ int MovePicker::quiet_score(Move m) const {
 
     return s;
 }
+static bool has_legal_move(const Position& pos) {
+    Move moves[256];
+    const int n = pos.gen(moves, GEN_ALL);
+    for (int i = 0; i < n; ++i)
+        if (pos.legal(moves[i]))
+            return true;
+    return false;
+}
+
 Move MovePicker::next(bool skipQuiets) {
     for (;;) switch (stage) {
     case TT:
@@ -579,14 +598,17 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
     if (pos.is_draw(ply)) return 0;
     bool inCheck = pos.in_check();
     if (ply >= MAX_PLY) {
-        if (!inCheck && !QuietSearchOutput) ++qsEvals;
-        return inCheck ? 0 : pos.evaluate();
+        if (!has_legal_move(pos))
+            return inCheck ? -MATE + ply : 0;
+        if (inCheck) return 0;
+        if (!QuietSearchOutput) ++qsEvals;
+        return pos.evaluate();
     }
 
     TTData tt; U64 key = pos.key();
     TTable::Cl& tte = TT.at(key);   // computed once; reused by every probe/store below on this same key
     bool hit = TT.probe(tte, key, ply, tt);
-    if (hit && !QuietSearchOutput) ++qsTTHits;
+    if (hit) if (!QuietSearchOutput) ++qsTTHits;
     if (!PV && hit && tt.score != NONE && ((tt.bound & B_LOWER && tt.score >= beta) || (tt.bound & B_UPPER && tt.score <= alpha))) {
         if (!QuietSearchOutput) ++qsTTCutoffs;
         return tt.score;
@@ -600,7 +622,11 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
         else { if (!QuietSearchOutput) ++qsEvals; ev = pos.evaluate(); }
         best = ev;
         if (hit && tt.score != NONE && !(tt.bound == B_NONE) && ((tt.score > ev && (tt.bound & B_LOWER)) || (tt.score < ev && (tt.bound & B_UPPER)))) best = tt.score;
-        if (best >= beta) { if (!hit) TT.store(tte, key, best, ev, 0, B_LOWER, false, 0, ply); return best; }
+        if (best >= beta) {
+            if (!has_legal_move(pos)) return 0;
+            if (!hit) TT.store(tte, key, best, ev, 0, B_LOWER, false, 0, ply);
+            return best;
+        }
         if (best > alpha) alpha = best;
         futBase = ev + 200;
     }
@@ -609,7 +635,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
     while ((m = mp.next()) != 0) {
         if (!pos.legal(m)) { if (!QuietSearchOutput) ++qsIllegalMoves; continue; }
         moves++;
-        if (inCheck && !QuietSearchOutput) ++qsCheckEvasions;
+        if (inCheck) if (!QuietSearchOutput) ++qsCheckEvasions;
         if (!inCheck && best > -TBWIN_IN_MAX) {
             if (mtype(m) != PROMO && futBase + PieceValue[mtype(m) == EP ? PAWN : ptype(pos.board[mto(m)])] <= alpha && !pos.gives_check(m)) {
                 if (!QuietSearchOutput) ++qsDeltaPrunes;
@@ -635,6 +661,11 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
         }
     }
     if (inCheck && !moves) return -MATE + ply;
+    // Qsearch only generates captures outside check. If none are legal, test
+    // quiet moves before accepting stand-pat: a stalemate is a draw, not an
+    // ordinary static evaluation.
+    if (!inCheck && !moves && !has_legal_move(pos))
+        return 0;
     TT.store(tte, key, best, NONE, 0, best >= beta ? B_LOWER : (PV && bestMove) ? B_EXACT : B_UPPER, false, bestMove, ply);
     return best;
 }
@@ -651,7 +682,11 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
     bool inCheck = pos.in_check();
     if (!root) {
         if (pos.is_draw(ply)) return 0;
-        if (ply >= MAX_PLY) return inCheck ? 0 : pos.evaluate();
+        if (ply >= MAX_PLY) {
+            if (!has_legal_move(pos))
+                return inCheck ? -MATE + ply : 0;
+            return inCheck ? 0 : pos.evaluate();
+        }
         alpha = std::max(alpha, -MATE + ply); beta = std::min(beta, MATE - ply - 1);
         if (alpha >= beta) return alpha;
     }
@@ -779,7 +814,8 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         int r0 = LMR[std::min(depth, 63)][std::min(moveCount, 63)];
         int histScore = quiet ? hist[us][f][t] + (ply >= 1 && ss[ply - 1].cur && ss[ply - 1].cur != NULLMV ? ss[ply - 1].cont[pc][t] : 0) : 0;
 
-        if (!root && best > -TBWIN_IN_MAX && pos.has_nonpawn(us)) {
+        // Never prune legal evasions: a quiet or losing-looking move may be the only way out of check.
+        if (!root && !inCheck && best > -TBWIN_IN_MAX && pos.has_nonpawn(us)) {
             int lmrDepth = std::max(newDepth - r0 + (improving ? 0 : 0), 0);
             if (skipQuiets && quiet) continue;
             if (!capture && !givesCheck) {
@@ -851,7 +887,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
 
             // When root evaluations have been volatile, search less
             // aggressively: the current position is less predictable.
-            if (EvalInstability > 0.55 && quiet)
+            if (EvalInstability.load(std::memory_order_relaxed) > 0.55 && quiet)
                 r -= 1;
 
             // Additional protection for promising moves
@@ -875,9 +911,6 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         if (Stop.load(std::memory_order_relaxed)) return 0;
 
         if (root) {
-            // Root moves are searched in rootIdx order and are not reordered
-            // until this search call returns, so retain the index instead of
-            // linearly searching the vector for the move again.
             RootMove& rm = rootMoves[currentRootIndex];
             rm.selDepth = selDepth;
             if (moveCount == 1 || v > alpha) {
@@ -893,8 +926,8 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
                 if (PV) { pvt[ply][ply] = m; for (int k = ply + 1; k < pvl[ply + 1]; k++) pvt[ply][k] = pvt[ply + 1][k]; pvl[ply] = std::max(pvl[ply + 1], ply + 1); }
                 if (v >= beta) {
                     if (!QuietSearchOutput) ++diagBetaCutoffs;
-                    if (moveCount == 1 && !QuietSearchOutput) ++diagFirstMoveCutoffs;
-                    if (!root && m == ttMove && !QuietSearchOutput) ++diagTTMoveCutoffs;
+                    if (moveCount == 1) if (!QuietSearchOutput) ++diagFirstMoveCutoffs;
+                    if (!root && m == ttMove) if (!QuietSearchOutput) ++diagTTMoveCutoffs;
                     break;
                 }
                 alpha = v;
