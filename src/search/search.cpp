@@ -761,7 +761,12 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
     size_t rootIdx = pvIdx;
     for (;;) {
         Move m;
-        if (root) { if (rootIdx >= rootMoves.size()) break; m = rootMoves[rootIdx++].move; }   // root: previous-iteration order
+        size_t currentRootIndex = 0;
+        if (root) {
+            if (rootIdx >= rootMoves.size()) break;
+            currentRootIndex = rootIdx;
+            m = rootMoves[rootIdx++].move;
+        }   // root: previous-iteration order
         else if (!(m = mp.next(skipQuiets))) break;
         if (m == excluded) continue;
         if (!pos.legal(m)) continue;
@@ -870,7 +875,10 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         if (Stop.load(std::memory_order_relaxed)) return 0;
 
         if (root) {
-            RootMove& rm = *std::find_if(rootMoves.begin(), rootMoves.end(), [&](const RootMove& x) { return x.move == m; });
+            // Root moves are searched in rootIdx order and are not reordered
+            // until this search call returns, so retain the index instead of
+            // linearly searching the vector for the move again.
+            RootMove& rm = rootMoves[currentRootIndex];
             rm.selDepth = selDepth;
             if (moveCount == 1 || v > alpha) {
                 rm.score = v; rm.pv.assign(1, m);
