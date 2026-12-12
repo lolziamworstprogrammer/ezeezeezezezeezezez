@@ -19,15 +19,32 @@ struct TTable {
         free(p);
 #endif
     }
-    ~TTable() { afree(t); }
+    void release() {
+        if (!t) return;
+        for (size_t i = 0; i < n; ++i)
+            t[i].~Cl();
+        afree(t);
+        t = nullptr;
+        n = 0;
+    }
+    ~TTable() { release(); }
     void resize(size_t mb) {
-        afree(t); t = nullptr;
+        release();
         n = std::max<size_t>(1, mb * 1024 * 1024 / sizeof(Cl));
         t = (Cl*)amalloc(n * sizeof(Cl));
-        if (!t) { fprintf(stderr, "TT allocation failed\n"); exit(1); }
+        if (!t) { fprintf(stderr, "TT allocation failed\\n"); exit(1); }
+        for (size_t i = 0; i < n; ++i)
+            ::new (static_cast<void*>(&t[i])) Cl;
         clear();
     }
-    void clear() { memset((void*)t, 0, n * sizeof(Cl)); gen = 0; }
+    void clear() {
+        for (size_t i = 0; i < n; ++i)
+            for (E& entry : t[i].e) {
+                entry.k.store(0, std::memory_order_relaxed);
+                entry.d.store(0, std::memory_order_relaxed);
+            }
+        gen = 0;
+    }
     Cl& at(U64 key) const { return t[(unsigned __int128)key * n >> 64]; }
     static Value to_tt(Value v, int ply) { return v >= MATE_IN_MAX ? v + ply : v <= -MATE_IN_MAX ? v - ply : v; }
     static Value from_tt(Value v, int ply) { return v >= MATE_IN_MAX ? v - ply : v <= -MATE_IN_MAX ? v + ply : v; }
@@ -94,7 +111,7 @@ int OptHash = 64, OptThreads = 1, OptMultiPV = 1, OptOverhead = 30, OptSyzProbeD
 bool OptPonder = true;
 bool OptAdaptiveTime = true;
 double SearchComplexity = 0.5; // root-position estimate in [0, 1]
-double EvalInstability = 0.0;
+std::atomic<double> EvalInstability{ 0.0 };
 Value PreviousRootEval = 0;
 bool HasPreviousRootEval = false;
 bool QuietSearchOutput = false; // suppress per-move UCI output during native SPSA self-play
