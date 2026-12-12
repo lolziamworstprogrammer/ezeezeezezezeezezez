@@ -89,8 +89,7 @@ static void mcts_expand(
         );
 
         const size_t candidateCount = std::min<size_t>(
-            rootMoves.size(),
-            std::clamp<size_t>((rootMoves.size() + 3) / 4, 4, 6)
+            rootMoves.size(), 3
         );
 
         // Stage 3: replace the cheap estimate with a genuine shallow PVS
@@ -104,7 +103,7 @@ static void mcts_expand(
 
             const size_t index = candidateOrder[j];
             scores[index] = mcts_pvs_prior(
-                worker, pos, rootMoves[index].move, 3
+                worker, pos, rootMoves[index].move, 2
             );
             ++pvsScored;
         }
@@ -222,8 +221,13 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
     // Start the clock before root PVS-prior generation. Those searches are
     // part of MCTS work and must consume the same budget as simulations.
     const i64 began = now_ms();
-    const i64 budget = timeLimited ? std::max<i64>(1, MaximumTime / 5) : 0;
-    const i64 deadline = timeLimited ? began + budget : 0;
+    // Reserve at most 10% of the clock for MCTS. Fixed-depth/infinite
+    // searches still get a small hard startup budget instead of unbounded
+    // MCTS work before iterative-deepening PVS begins.
+    const i64 budget = timeLimited
+        ? std::max<i64>(1, MaximumTime / 10)
+        : 25;
+    const i64 deadline = began + budget;
     mcts_expand(
         root,
         sim,
@@ -236,7 +240,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
 
     for (int it = 0; it < simulations; ++it) {
         if (Stop.load(std::memory_order_relaxed)) break;
-        if (timeLimited && now_ms() >= deadline) break;
+        if (now_ms() >= deadline) break;
         MCTSNode* node = &root;
         int ply = 0;
 
