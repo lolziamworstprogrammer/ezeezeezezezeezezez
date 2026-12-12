@@ -227,7 +227,8 @@ struct Thread {
     U64 qsNodes = 0, qsEvals = 0, qsTTHits = 0, qsTTCutoffs = 0;
     U64 qsDeltaPrunes = 0, qsSEEPrunes = 0, qsIllegalMoves = 0;
     U64 qsMovesSearched = 0, qsCheckEvasions = 0;
-    int rootDepth = 0, completedDepth = 0, selDepth = 0, pvIdx = 0;
+    int rootDepth = 0, selDepth = 0, pvIdx = 0;
+    std::atomic<int> completedDepth{ 0 };
     std::vector<RootMove> rootMoves;
     int16_t hist[2][64][64];
     int16_t capHist[16][64][7];
