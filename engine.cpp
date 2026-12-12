@@ -291,16 +291,41 @@ namespace NNUE {
 
         const __m256i one16 = _mm256_set1_epi16(1);
         for (int o = 0; o < 32; o++) {
-            __m256i sum32 = _mm256_setzero_si256();
+            // Four independent accumulators shorten the dependency chain in the
+            // 512-input dot product while preserving the exact integer sum.
+            __m256i sum0 = _mm256_setzero_si256();
+            __m256i sum1 = _mm256_setzero_si256();
+            __m256i sum2 = _mm256_setzero_si256();
+            __m256i sum3 = _mm256_setzero_si256();
             const int8_t* w = w0 + o * 512;
-            for (int i = 0; i < 512; i += 64) {
-                __m256i xv0 = _mm256_loadu_si256((const __m256i*)(x + i));
-                __m256i wv0 = _mm256_loadu_si256((const __m256i*)(w + i));
-                __m256i xv1 = _mm256_loadu_si256((const __m256i*)(x + i + 32));
-                __m256i wv1 = _mm256_loadu_si256((const __m256i*)(w + i + 32));
-                sum32 = _mm256_add_epi32(sum32, _mm256_madd_epi16(_mm256_maddubs_epi16(xv0, wv0), one16));
-                sum32 = _mm256_add_epi32(sum32, _mm256_madd_epi16(_mm256_maddubs_epi16(xv1, wv1), one16));
+            for (int i = 0; i < 512; i += 256) {
+                const int j0 = i, j1 = i + 64, j2 = i + 128, j3 = i + 192;
+                __m256i x00 = _mm256_loadu_si256((const __m256i*)(x + j0));
+                __m256i w00 = _mm256_loadu_si256((const __m256i*)(w + j0));
+                __m256i x01 = _mm256_loadu_si256((const __m256i*)(x + j0 + 32));
+                __m256i w01 = _mm256_loadu_si256((const __m256i*)(w + j0 + 32));
+                __m256i x10 = _mm256_loadu_si256((const __m256i*)(x + j1));
+                __m256i w10 = _mm256_loadu_si256((const __m256i*)(w + j1));
+                __m256i x11 = _mm256_loadu_si256((const __m256i*)(x + j1 + 32));
+                __m256i w11 = _mm256_loadu_si256((const __m256i*)(w + j1 + 32));
+                __m256i x20 = _mm256_loadu_si256((const __m256i*)(x + j2));
+                __m256i w20 = _mm256_loadu_si256((const __m256i*)(w + j2));
+                __m256i x21 = _mm256_loadu_si256((const __m256i*)(x + j2 + 32));
+                __m256i w21 = _mm256_loadu_si256((const __m256i*)(w + j2 + 32));
+                __m256i x30 = _mm256_loadu_si256((const __m256i*)(x + j3));
+                __m256i w30 = _mm256_loadu_si256((const __m256i*)(w + j3));
+                __m256i x31 = _mm256_loadu_si256((const __m256i*)(x + j3 + 32));
+                __m256i w31 = _mm256_loadu_si256((const __m256i*)(w + j3 + 32));
+                sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(_mm256_maddubs_epi16(x00, w00), one16));
+                sum0 = _mm256_add_epi32(sum0, _mm256_madd_epi16(_mm256_maddubs_epi16(x01, w01), one16));
+                sum1 = _mm256_add_epi32(sum1, _mm256_madd_epi16(_mm256_maddubs_epi16(x10, w10), one16));
+                sum1 = _mm256_add_epi32(sum1, _mm256_madd_epi16(_mm256_maddubs_epi16(x11, w11), one16));
+                sum2 = _mm256_add_epi32(sum2, _mm256_madd_epi16(_mm256_maddubs_epi16(x20, w20), one16));
+                sum2 = _mm256_add_epi32(sum2, _mm256_madd_epi16(_mm256_maddubs_epi16(x21, w21), one16));
+                sum3 = _mm256_add_epi32(sum3, _mm256_madd_epi16(_mm256_maddubs_epi16(x30, w30), one16));
+                sum3 = _mm256_add_epi32(sum3, _mm256_madd_epi16(_mm256_maddubs_epi16(x31, w31), one16));
             }
+            __m256i sum32 = _mm256_add_epi32(_mm256_add_epi32(sum0, sum1), _mm256_add_epi32(sum2, sum3));
             __m128i sum128 = _mm_add_epi32(_mm256_castsi256_si128(sum32), _mm256_extracti128_si256(sum32, 1));
             sum128 = _mm_hadd_epi32(sum128, sum128);
             sum128 = _mm_hadd_epi32(sum128, sum128);
@@ -1110,7 +1135,8 @@ struct TTable {
             if ((k ^ d) == key && d) {
                 o.move = (Move)d; o.score = from_tt((int16_t)(d >> 16), ply); o.eval = (int16_t)(d >> 32); o.depth = (d >> 48) & 255;
                 int gb = d >> 56; o.bound = gb & 3; o.pv = gb & 4;
-                if ((unsigned)(gb >> 3) != (gen & 31)) { U64 nd = (d & 0x00FFFFFFFFFFFFFFULL) | ((U64)((gb & 7) | ((gen & 31) << 3)) << 56); c.e[i].d.store(nd, std::memory_order_relaxed); c.e[i].k.store(key ^ nd, std::memory_order_relaxed); }
+                // Keep the generation from the last store. Refreshing it on
+                // every probe caused two extra atomic writes on every aged hit.
                 return true;
             }
         }
@@ -1427,6 +1453,8 @@ struct Thread {
     int id;
     Position pos;
     std::atomic<U64> nodes{ 0 };
+    // Keep the recursive hot path thread-local; publish in 1024-node batches.
+    U64 localNodes = 0;
     // Per-iteration search-order diagnostics; thread-local to avoid hot-loop atomics.
     U64 diagSearchNodes = 0, diagMovesSearched = 0;
     U64 diagBetaCutoffs = 0, diagFirstMoveCutoffs = 0, diagTTMoveCutoffs = 0;
@@ -1455,6 +1483,19 @@ struct Thread {
     static void upd(int16_t& h, int bonus) { int v = h; v += bonus - v * std::abs(bonus) / 16384; h = (int16_t)v; }
 
     void check_limits();
+    void count_node() {
+        if ((++localNodes & 1023) == 0) {
+            nodes.fetch_add(1024, std::memory_order_relaxed);
+            check_limits();
+        }
+    }
+    void flush_nodes() {
+        const U64 remainder = localNodes & 1023;
+        if (remainder) {
+            nodes.fetch_add(remainder, std::memory_order_relaxed);
+            localNodes -= remainder;
+        }
+    }
     template <bool PV> Value search(Value alpha, Value beta, int depth, int ply, bool cutNode);
     template <bool PV> Value qsearch(Value alpha, Value beta, int ply);
     void iterate();
@@ -1799,7 +1840,7 @@ void Thread::update_stats(Move best, int depth, int ply, Move* quiets, int nq, M
 template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
     if (!QuietSearchOutput) ++qsNodes;
     pvl[ply] = ply;
-    if ((nodes.fetch_add(1, std::memory_order_relaxed) & 1023) == 0) check_limits();
+    count_node();
     if (Stop.load(std::memory_order_relaxed)) return 0;
     if (PV) selDepth = std::max(selDepth, ply + 1);
     if (pos.is_draw(ply)) return 0;
@@ -1882,7 +1923,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
     if (depth <= 0) return qsearch<PV>(alpha, beta, ply);
     if (!QuietSearchOutput) ++diagSearchNodes;
     pvl[ply] = ply;
-    if ((nodes.fetch_add(1, std::memory_order_relaxed) & 1023) == 0) check_limits();
+    count_node();
     if (Stop.load(std::memory_order_relaxed)) return 0;
     if (PV) selDepth = std::max(selDepth, ply + 1);
     const int us = pos.side;
@@ -2230,6 +2271,7 @@ void Thread::iterate() {
             }
         }
     }
+    flush_nodes();
 }
 
 // ----------------------------------------------------------------------------
@@ -2660,7 +2702,7 @@ void start_search() {
     }
     while ((int)Threads.size() < OptThreads) Threads.emplace_back(new Thread((int)Threads.size()));
     while ((int)Threads.size() > OptThreads) Threads.pop_back();
-    for (auto& t : Threads) { t->pos.copy_from(RootPos); t->rootMoves = rms; t->nodes = 0; t->completedDepth = 0; }
+    for (auto& t : Threads) { t->pos.copy_from(RootPos); t->rootMoves = rms; t->nodes = 0; t->localNodes = 0; t->completedDepth = 0; }
     std::vector<std::thread> helpers;
     for (size_t i = 1; i < Threads.size(); i++) helpers.emplace_back([i] { Threads[i]->iterate(); });
     Threads[0]->iterate();
