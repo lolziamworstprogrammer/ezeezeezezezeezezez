@@ -6,6 +6,7 @@ struct MCTSNode {
     int side = WHITE;
     int visits = 0;
     double valueSum = 0.0; // always from the root side's perspective
+    double valueSqSum = 0.0;
     float prior = 1.0f;
     bool expanded = false;
     std::vector<std::pair<Move, float>> unexpanded;
@@ -225,11 +226,19 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
         while (node->expanded && node->unexpanded.empty() && !node->children.empty() && ply < 64) {
             const double sign = node->side == rootSide ? 1.0 : -1.0;
             const double rootN = std::sqrt((double)std::max(1, node->visits));
+            const double mean = node->visits
+                ? node->valueSum / node->visits : 0.0;
+            const double variance = node->visits
+                ? std::max(0.0, node->valueSqSum / node->visits - mean * mean)
+                : 1.0;
+            // Increase exploration when outcomes at this node are uncertain;
+            // settle toward the base constant as the value estimate stabilizes.
+            const double cpuct = 1.10 + 0.65 * std::sqrt(variance);
             MCTSNode* best = nullptr;
             double bestScore = -1e100;
             for (MCTSNode* child : node->children) {
                 double q = child->visits ? child->valueSum / child->visits : 0.0;
-                double u = 1.35 * child->prior * rootN / (1.0 + child->visits);
+                double u = cpuct * child->prior * rootN / (1.0 + child->visits);
                 double score = sign * q + u;
                 if (score > bestScore) { bestScore = score; best = child; }
             }
@@ -287,6 +296,7 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
         for (MCTSNode* cur = node; cur; cur = cur->parent) {
             ++cur->visits;
             cur->valueSum += value;
+            cur->valueSqSum += value * value;
         }
         ++completed;
 
