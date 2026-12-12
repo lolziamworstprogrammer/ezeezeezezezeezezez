@@ -51,21 +51,23 @@ struct Position
         StateInfo& state = const_cast<StateInfo&>(st[sp]);
         if (!state.attackMapValid) {
             state.attackMap[WHITE] = state.attackMap[BLACK] = 0;
-            U64 piecesOfSide = byColor[by];
-            while (piecesOfSide) {
-                int from = pop_lsb(piecesOfSide);
-                int pc = board[from];
-                U64 attacks = 0;
-                switch (ptype(pc)) {
-                case PAWN:   attacks = PawnAtt[by][from]; break;
-                case KNIGHT: attacks = KnightAtt[from]; break;
-                case BISHOP: attacks = bishop_att(from, occ()); break;
-                case ROOK:   attacks = rook_att(from, occ()); break;
-                case QUEEN:  attacks = bishop_att(from, occ()) | rook_att(from, occ()); break;
-                case KING:   attacks = KingAtt[from]; break;
-                default: break;
+            for (int color = WHITE; color <= BLACK; ++color) {
+                U64 piecesOfSide = byColor[color];
+                while (piecesOfSide) {
+                    int from = pop_lsb(piecesOfSide);
+                    int pc = board[from];
+                    U64 attacks = 0;
+                    switch (ptype(pc)) {
+                    case PAWN:   attacks = PawnAtt[color][from]; break;
+                    case KNIGHT: attacks = KnightAtt[from]; break;
+                    case BISHOP: attacks = bishop_att(from, occ()); break;
+                    case ROOK:   attacks = rook_att(from, occ()); break;
+                    case QUEEN:  attacks = bishop_att(from, occ()) | rook_att(from, occ()); break;
+                    case KING:   attacks = KingAtt[from]; break;
+                    default: break;
+                    }
+                    state.attackMap[color] |= attacks;
                 }
-                state.attackMap[by] |= attacks;
             }
             state.attackMapValid = true;
         }
