@@ -837,11 +837,11 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
                 r--;
 
             // Keep reductions within safe bounds
-            r = std::clamp(r, 0, std::max(0, newDepth - 1));
+            r = std::clamp(r, 0, std::max(0, childDepth - 1));
 
             int d = childDepth - r;
             v = -search<false>(-alpha - 1, -alpha, d, ply + 1, true);
-            if (v > alpha && d < newDepth) v = -search<false>(-alpha - 1, -alpha, childDepth, ply + 1, !cutNode);
+            if (v > alpha && d < childDepth) v = -search<false>(-alpha - 1, -alpha, childDepth, ply + 1, !cutNode);
         }
         else if (!PV || moveCount > 1) v = -search<false>(-alpha - 1, -alpha, childDepth, ply + 1, !cutNode);
         else v = alpha + 1;
