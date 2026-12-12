@@ -50,11 +50,19 @@ struct TTable {
             if (!d && !k) { rep = &c.e[i]; break; }
             if ((k ^ d) == key) { rep = &c.e[i]; same = true; old = d; break; }
             int age = ((int)(gen & 31) - (int)(d >> 59) + 32) & 31;
-            int s = (int)((d >> 48) & 255) - 8 * age;
+            const int depth = (int)((d >> 48) & 255);
+            const int flags = (int)((d >> 56) & 7);
+            // Keep deep, exact and PV entries longer; age still dominates stale data.
+            const int s = depth - 8 * age
+                + ((flags & B_EXACT) ? 4 : 0)
+                + ((flags & 4) ? 2 : 0);
             if (s < repScore) { repScore = s; rep = &c.e[i]; }
         }
         if (same) {
             if (!m) m = (Move)old;
+            // A qsearch or in-check store may not have a fresh static eval.
+            // Preserve the existing eval instead of erasing a useful TT value.
+            if (ev == NONE) ev = (int16_t)(old >> 32);
             int od = (old >> 48) & 255; unsigned og = (old >> 59);
             if (!(bound == B_EXACT || depth + 4 + 2 * pv > od || og != (gen & 31))) { if (m != (Move)old) { U64 nd = (old & ~0xFFFFULL) | m; rep->d.store(nd, std::memory_order_relaxed); rep->k.store(key ^ nd, std::memory_order_relaxed); } return; }
         }
