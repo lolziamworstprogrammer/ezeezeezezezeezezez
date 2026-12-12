@@ -724,7 +724,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
             // Selection is cheap here because the capture list is small.
             for (int i = 0; i < pn; ++i) {
                 int bestIndex = i;
-                int bestScore = std::numeric_limits<int>::min();
+                int bestScore = -1000000000;
                 for (int j = i; j < pn; ++j) {
                     const int from = mfrom(pm[j]), to = mto(pm[j]);
                     const int attacker = pos.board[from];
