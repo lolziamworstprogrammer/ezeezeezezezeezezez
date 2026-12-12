@@ -873,7 +873,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
 
             // When root evaluations have been volatile, search less
             // aggressively: the current position is less predictable.
-            if (EvalInstability > 0.55 && quiet)
+            if (EvalInstability.load(std::memory_order_relaxed) > 0.55 && quiet)
                 r -= 1;
 
             // Additional protection for promising moves
