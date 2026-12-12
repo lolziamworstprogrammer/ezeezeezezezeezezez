@@ -148,5 +148,5 @@ namespace NNUE {
 #endif
     }
 }  // namespace NNUE
-int correctionHistory[2][16384] = {};
+std::atomic<int> correctionHistory[2][16384] = {};
 // ----------------------------------------------------------------------------
