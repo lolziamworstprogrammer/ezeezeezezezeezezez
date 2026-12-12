@@ -571,7 +571,7 @@ void Thread::update_stats(Move best, int depth, int ply, Move* quiets, int nq, M
 }
 
 template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
-    ++qsNodes;
+    if (!QuietSearchOutput) ++qsNodes;
     pvl[ply] = ply;
     if ((nodes.fetch_add(1, std::memory_order_relaxed) & 1023) == 0) check_limits();
     if (Stop.load(std::memory_order_relaxed)) return 0;
@@ -579,16 +579,16 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
     if (pos.is_draw(ply)) return 0;
     bool inCheck = pos.in_check();
     if (ply >= MAX_PLY) {
-        if (!inCheck) ++qsEvals;
+        if (!inCheck && !QuietSearchOutput) ++qsEvals;
         return inCheck ? 0 : pos.evaluate();
     }
 
     TTData tt; U64 key = pos.key();
     TTable::Cl& tte = TT.at(key);   // computed once; reused by every probe/store below on this same key
     bool hit = TT.probe(tte, key, ply, tt);
-    if (hit) ++qsTTHits;
+    if (hit && !QuietSearchOutput) ++qsTTHits;
     if (!PV && hit && tt.score != NONE && ((tt.bound & B_LOWER && tt.score >= beta) || (tt.bound & B_UPPER && tt.score <= alpha))) {
-        ++qsTTCutoffs;
+        if (!QuietSearchOutput) ++qsTTCutoffs;
         return tt.score;
     }
 
@@ -597,7 +597,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
     else {
         Value ev;
         if (hit && tt.eval != NONE) ev = tt.eval;
-        else { ++qsEvals; ev = pos.evaluate(); }
+        else { if (!QuietSearchOutput) ++qsEvals; ev = pos.evaluate(); }
         best = ev;
         if (hit && tt.score != NONE && !(tt.bound == B_NONE) && ((tt.score > ev && (tt.bound & B_LOWER)) || (tt.score < ev && (tt.bound & B_UPPER)))) best = tt.score;
         if (best >= beta) { if (!hit) TT.store(tte, key, best, ev, 0, B_LOWER, false, 0, ply); return best; }
@@ -607,18 +607,18 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
     MovePicker mp(*this, ply, hit ? tt.move : 0, true);
     Move bestMove = 0, m; int moves = 0;
     while ((m = mp.next()) != 0) {
-        if (!pos.legal(m)) { ++qsIllegalMoves; continue; }
+        if (!pos.legal(m)) { if (!QuietSearchOutput) ++qsIllegalMoves; continue; }
         moves++;
-        if (inCheck) ++qsCheckEvasions;
+        if (inCheck && !QuietSearchOutput) ++qsCheckEvasions;
         if (!inCheck && best > -TBWIN_IN_MAX) {
             if (mtype(m) != PROMO && futBase + PieceValue[mtype(m) == EP ? PAWN : ptype(pos.board[mto(m)])] <= alpha && !pos.gives_check(m)) {
-                ++qsDeltaPrunes;
+                if (!QuietSearchOutput) ++qsDeltaPrunes;
                 best = std::max(best, std::min(futBase, alpha));
                 continue;
             }
-            if (!pos.see_ge(m, 0)) { ++qsSEEPrunes; continue; }
+            if (!pos.see_ge(m, 0)) { if (!QuietSearchOutput) ++qsSEEPrunes; continue; }
         }
-        ++qsMovesSearched;
+        if (!QuietSearchOutput) ++qsMovesSearched;
         PREFETCH(&TT.at(pos.key_after(m)));
         pos.do_move(m);
         Value v = -qsearch<PV>(-beta, -alpha, ply + 1);
@@ -642,7 +642,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
 template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int ply, bool cutNode) {
     const bool root = ply == 0;
     if (depth <= 0) return qsearch<PV>(alpha, beta, ply);
-    ++diagSearchNodes;
+    if (!QuietSearchOutput) ++diagSearchNodes;
     pvl[ply] = ply;
     if ((nodes.fetch_add(1, std::memory_order_relaxed) & 1023) == 0) check_limits();
     if (Stop.load(std::memory_order_relaxed)) return 0;
@@ -806,7 +806,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         else if (givesCheck) ext = 1;
         newDepth += ext;
 
-        ++diagMovesSearched; // Count only moves that survive pruning and enter search.
+        if (!QuietSearchOutput) ++diagMovesSearched; // Count only moves that survive pruning and enter search.
         ss[ply].cur = m; ss[ply].cont = cont[pc][t];
         PREFETCH(&TT.at(pos.key_after(m)));
         pos.do_move(m);
@@ -892,9 +892,9 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
                 bestMove = m;
                 if (PV) { pvt[ply][ply] = m; for (int k = ply + 1; k < pvl[ply + 1]; k++) pvt[ply][k] = pvt[ply + 1][k]; pvl[ply] = std::max(pvl[ply + 1], ply + 1); }
                 if (v >= beta) {
-                    ++diagBetaCutoffs;
-                    if (moveCount == 1) ++diagFirstMoveCutoffs;
-                    if (!root && m == ttMove) ++diagTTMoveCutoffs;
+                    if (!QuietSearchOutput) ++diagBetaCutoffs;
+                    if (moveCount == 1 && !QuietSearchOutput) ++diagFirstMoveCutoffs;
+                    if (!root && m == ttMove && !QuietSearchOutput) ++diagTTMoveCutoffs;
                     break;
                 }
                 alpha = v;
