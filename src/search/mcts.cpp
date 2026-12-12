@@ -328,12 +328,23 @@ static void run_root_mcts(const Position& rootPos, std::vector<RootMove>& rootMo
     }
 
     if (root.children.empty()) return;
-    std::stable_sort(rootMoves.begin(), rootMoves.end(), [&](const RootMove& a, const RootMove& b) {
-        auto visits = [&](Move m) {
-            for (const auto& c : root.children) if (c->move == m) return c->visits;
-            return 0;
-            };
-        return visits(a.move) > visits(b.move);
+
+    // Preserve MCTS visit counts on root moves so alpha-beta can use them
+    // as a tie-breaker throughout iterative deepening. Alpha-beta scores
+    // and previous-iteration scores always take priority.
+    for (RootMove& rm : rootMoves) {
+        rm.mctsVisits = 0;
+        for (const MCTSNode* child : root.children) {
+            if (child->move == rm.move) {
+                rm.mctsVisits = child->visits;
+                break;
+            }
+        }
+    }
+
+    std::stable_sort(rootMoves.begin(), rootMoves.end(),
+        [](const RootMove& a, const RootMove& b) {
+            return a.mctsVisits > b.mctsVisits;
         });
     if (!QuietSearchOutput)
         printf("info string StockZero PUCT: %d/%d simulations, shallow-PVS root priors\n", completed, simulations);
