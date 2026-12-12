@@ -417,7 +417,7 @@ void start_search() {
     }
     while ((int)Threads.size() < OptThreads) Threads.emplace_back(new Thread((int)Threads.size()));
     while ((int)Threads.size() > OptThreads) Threads.pop_back();
-    for (auto& t : Threads) { t->pos.copy_from(RootPos); t->rootMoves = rms; t->nodes = 0; t->completedDepth = 0; }
+    for (auto& t : Threads) { t->pos.copy_from(RootPos); t->rootMoves = rms; t->nodes = 0; t->localNodes = 0; t->completedDepth = 0; }
     std::vector<std::thread> helpers;
     for (size_t i = 1; i < Threads.size(); i++) helpers.emplace_back([i] { Threads[i]->iterate(); });
     Threads[0]->iterate();
