@@ -219,6 +219,10 @@ struct Thread {
     // Per-iteration search-order diagnostics; thread-local to avoid hot-loop atomics.
     U64 diagSearchNodes = 0, diagMovesSearched = 0;
     U64 diagBetaCutoffs = 0, diagFirstMoveCutoffs = 0, diagTTMoveCutoffs = 0;
+    // Thread-local qsearch counters: no atomics in the recursive hot path.
+    U64 qsNodes = 0, qsEvals = 0, qsTTHits = 0, qsTTCutoffs = 0;
+    U64 qsDeltaPrunes = 0, qsSEEPrunes = 0, qsIllegalMoves = 0;
+    U64 qsMovesSearched = 0, qsCheckEvasions = 0;
     int rootDepth = 0, completedDepth = 0, selDepth = 0, pvIdx = 0;
     std::vector<RootMove> rootMoves;
     int16_t hist[2][64][64];
@@ -459,7 +463,18 @@ void Thread::print_info(int depth) {
     if (QuietSearchOutput) return;
     U64 searchNodes = 0, movesSearched = 0, betaCutoffs = 0;
     U64 firstMoveCutoffs = 0, ttMoveCutoffs = 0;
+    U64 qNodes = 0, qEvals = 0, qTTHits = 0, qTTCutoffs = 0;
+    U64 qDelta = 0, qSEE = 0, qIllegal = 0, qMoves = 0, qEvasions = 0;
     for (const auto& t : Threads) {
+        qNodes += t->qsNodes;
+        qEvals += t->qsEvals;
+        qTTHits += t->qsTTHits;
+        qTTCutoffs += t->qsTTCutoffs;
+        qDelta += t->qsDeltaPrunes;
+        qSEE += t->qsSEEPrunes;
+        qIllegal += t->qsIllegalMoves;
+        qMoves += t->qsMovesSearched;
+        qEvasions += t->qsCheckEvasions;
         searchNodes += t->diagSearchNodes;
         movesSearched += t->diagMovesSearched;
         betaCutoffs += t->diagBetaCutoffs;
@@ -488,6 +503,12 @@ void Thread::print_info(int depth) {
         (unsigned long long)firstMoveCutoffs,
         betaCutoffs ? 100.0 * (double)firstMoveCutoffs / (double)betaCutoffs : 0.0,
         (unsigned long long)ttMoveCutoffs);
+    printf("info string qsearchstats depth %d nodes %llu evals %llu tt_hits %llu tt_cutoffs %llu delta_prunes %llu see_prunes %llu illegal %llu searched %llu check_evasions %llu\n",
+        depth, (unsigned long long)qNodes, (unsigned long long)qEvals,
+        (unsigned long long)qTTHits, (unsigned long long)qTTCutoffs,
+        (unsigned long long)qDelta, (unsigned long long)qSEE,
+        (unsigned long long)qIllegal, (unsigned long long)qMoves,
+        (unsigned long long)qEvasions);
     fflush(stdout);
 }
 void update_capture_history(
@@ -543,23 +564,33 @@ void Thread::update_stats(Move best, int depth, int ply, Move* quiets, int nq, M
 }
 
 template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
+    ++qsNodes;
     pvl[ply] = ply;
     if ((nodes.fetch_add(1, std::memory_order_relaxed) & 1023) == 0) check_limits();
     if (Stop.load(std::memory_order_relaxed)) return 0;
     if (PV) selDepth = std::max(selDepth, ply + 1);
     if (pos.is_draw(ply)) return 0;
     bool inCheck = pos.in_check();
-    if (ply >= MAX_PLY) return inCheck ? 0 : pos.evaluate();
+    if (ply >= MAX_PLY) {
+        if (!inCheck) ++qsEvals;
+        return inCheck ? 0 : pos.evaluate();
+    }
 
     TTData tt; U64 key = pos.key();
     TTable::Cl& tte = TT.at(key);   // computed once; reused by every probe/store below on this same key
     bool hit = TT.probe(tte, key, ply, tt);
-    if (!PV && hit && tt.score != NONE && ((tt.bound & B_LOWER && tt.score >= beta) || (tt.bound & B_UPPER && tt.score <= alpha))) return tt.score;
+    if (hit) ++qsTTHits;
+    if (!PV && hit && tt.score != NONE && ((tt.bound & B_LOWER && tt.score >= beta) || (tt.bound & B_UPPER && tt.score <= alpha))) {
+        ++qsTTCutoffs;
+        return tt.score;
+    }
 
     Value best, futBase = -INF;
     if (inCheck) best = -MATE + ply;
     else {
-        Value ev = hit && tt.eval != NONE ? tt.eval : pos.evaluate();
+        Value ev;
+        if (hit && tt.eval != NONE) ev = tt.eval;
+        else { ++qsEvals; ev = pos.evaluate(); }
         best = ev;
         if (hit && tt.score != NONE && !(tt.bound == B_NONE) && ((tt.score > ev && (tt.bound & B_LOWER)) || (tt.score < ev && (tt.bound & B_UPPER)))) best = tt.score;
         if (best >= beta) { if (!hit) TT.store(tte, key, best, ev, 0, B_LOWER, false, 0, ply); return best; }
@@ -569,12 +600,18 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
     MovePicker mp(*this, ply, hit ? tt.move : 0, true);
     Move bestMove = 0, m; int moves = 0;
     while ((m = mp.next()) != 0) {
-        if (!pos.legal(m)) continue;
+        if (!pos.legal(m)) { ++qsIllegalMoves; continue; }
         moves++;
+        if (inCheck) ++qsCheckEvasions;
         if (!inCheck && best > -TBWIN_IN_MAX) {
-            if (mtype(m) != PROMO && futBase + PieceValue[mtype(m) == EP ? PAWN : ptype(pos.board[mto(m)])] <= alpha && !pos.gives_check(m)) { best = std::max(best, std::min(futBase, alpha)); continue; }
-            if (!pos.see_ge(m, 0)) continue;
+            if (mtype(m) != PROMO && futBase + PieceValue[mtype(m) == EP ? PAWN : ptype(pos.board[mto(m)])] <= alpha && !pos.gives_check(m)) {
+                ++qsDeltaPrunes;
+                best = std::max(best, std::min(futBase, alpha));
+                continue;
+            }
+            if (!pos.see_ge(m, 0)) { ++qsSEEPrunes; continue; }
         }
+        ++qsMovesSearched;
         PREFETCH(&TT.at(pos.key_after(m)));
         pos.do_move(m);
         Value v = -qsearch<PV>(-beta, -alpha, ply + 1);
@@ -840,6 +877,9 @@ void Thread::iterate() {
     for (rootDepth = 1; rootDepth <= maxDepth && !Stop; rootDepth++) {
         diagSearchNodes = diagMovesSearched = 0;
         diagBetaCutoffs = diagFirstMoveCutoffs = diagTTMoveCutoffs = 0;
+        qsNodes = qsEvals = qsTTHits = qsTTCutoffs = 0;
+        qsDeltaPrunes = qsSEEPrunes = qsIllegalMoves = 0;
+        qsMovesSearched = qsCheckEvasions = 0;
         // Full lazy SMP: helper threads wait for the main thread to reach the
         // current depth before starting it, so no helper races ahead of the
         // leader and wastes work on depths the main thread hasn't finished.
