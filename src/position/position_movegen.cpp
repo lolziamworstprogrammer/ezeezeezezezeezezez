@@ -10,6 +10,8 @@ int nnue_sf161_eval(const Position&);
 
 struct StateInfo {
     U64 key, checkers, blockers[2];
+    U64 attackMap[2];
+    bool attackMapValid;
     int castling, ep, rule50, captured;
     Move move;
     alignas(32) int16_t acc[2][NNUE::H];
@@ -45,7 +47,33 @@ struct Position
         return (PawnAtt[BLACK][s] & pieces(WHITE, PAWN)) | (PawnAtt[WHITE][s] & pieces(BLACK, PAWN)) | (KnightAtt[s] & byType[KNIGHT]) |
             (KingAtt[s] & byType[KING]) | (bishop_att(s, o) & (byType[BISHOP] | byType[QUEEN])) | (rook_att(s, o) & (byType[ROOK] | byType[QUEEN]));
     }
-    bool attacked_by(int s, int by) const { return (attackers_to(s, occ()) & byColor[by]) != 0; }
+    U64 attacks_by(int by) const {
+        StateInfo& state = const_cast<StateInfo&>(st[sp]);
+        if (!state.attackMapValid) {
+            state.attackMap[WHITE] = state.attackMap[BLACK] = 0;
+            U64 piecesOfSide = byColor[by];
+            while (piecesOfSide) {
+                int from = pop_lsb(piecesOfSide);
+                int pc = board[from];
+                U64 attacks = 0;
+                switch (ptype(pc)) {
+                case PAWN:   attacks = PawnAtt[by][from]; break;
+                case KNIGHT: attacks = KnightAtt[from]; break;
+                case BISHOP: attacks = bishop_att(from, occ()); break;
+                case ROOK:   attacks = rook_att(from, occ()); break;
+                case QUEEN:  attacks = bishop_att(from, occ()) | rook_att(from, occ()); break;
+                case KING:   attacks = KingAtt[from]; break;
+                default: break;
+                }
+                state.attackMap[by] |= attacks;
+            }
+            state.attackMapValid = true;
+        }
+        return state.attackMap[by];
+    }
+    bool attacked_by(int s, int by) const {
+        return (attacks_by(by) & bb(s)) != 0;
+    }
 
     void refresh(StateInfo& s, int persp) const {
         if (!NNUE::loaded) return;
@@ -105,6 +133,7 @@ struct Position
         const StateInfo& o = st[sp];
         StateInfo& n = st[sp + 1];
         n.key = o.key ^ ZSide; n.castling = o.castling; n.rule50 = o.rule50 + 1; n.move = m; n.captured = 0;
+        n.attackMapValid = false;
         if (o.ep >= 0) n.key ^= ZEp[o.ep & 7];
         n.ep = -1;
         int us = side, them = us ^ 1, f = mfrom(m), t = mto(m), ty = mtype(m), pc = board[f];
@@ -176,6 +205,7 @@ struct Position
         StateInfo& n = st[sp + 1];
         n.key = o.key ^ ZSide ^ (o.ep >= 0 ? ZEp[o.ep & 7] : 0);
         n.castling = o.castling; n.ep = -1; n.rule50 = o.rule50 + 1; n.captured = 0; n.move = 0; n.checkers = 0; n.blockers[0] = o.blockers[0]; n.blockers[1] = o.blockers[1];
+        n.attackMap[0] = o.attackMap[0]; n.attackMap[1] = o.attackMap[1]; n.attackMapValid = o.attackMapValid;
         memcpy(n.acc, o.acc, sizeof n.acc);
         side ^= 1; sp++;
     }
