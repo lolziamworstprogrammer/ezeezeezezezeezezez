@@ -355,10 +355,19 @@ int capture_history_score(
     return th.capHist[piece][to][capturedPiece];
 }
 void update_correction_history(int side, U64 key, int bonus) {
-    int& h = correctionHistory[side][key & 16383];
-
-    h += bonus - h * std::abs(bonus) / 1024;
-    h = std::clamp(h, -1024, 1024);
+    std::atomic<int>& h = correctionHistory[side][key & 16383];
+    int old = h.load(std::memory_order_relaxed);
+    for (;;) {
+        const int next = std::clamp(
+            old + bonus - old * std::abs(bonus) / 1024,
+            -1024, 1024
+        );
+        if (h.compare_exchange_weak(
+                old, next,
+                std::memory_order_relaxed,
+                std::memory_order_relaxed))
+            break;
+    }
 }
 int MovePicker::quiet_score(Move m) const {
     int f = mfrom(m);
