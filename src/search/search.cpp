@@ -326,7 +326,10 @@ int MovePicker::capture_score(Move m) const {
     int attacker = pos.board[from];
     int victim = mtype(m) == EP ? PAWN : ptype(pos.board[to]);
 
-    int score = PieceValue[victim] * 8 - ptype(attacker);
+    // MVV-LVA gives valuable victims and cheap attackers priority;
+    // capture history breaks ties using what has worked in this position.
+    int score = PieceValue[victim] * 16
+        - PieceValue[ptype(attacker)] * 2;
 
     if (victim)
         score += th.capHist[attacker][to][victim] / 8;
@@ -717,6 +720,23 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         Value pb = beta + OptProbCutMargin - 60 * improving;
         if (depth >= 5 && std::abs(beta) < TBWIN_IN_MAX && !(hit && tt.depth >= depth - 3 && ttValue != NONE && ttValue < pb)) {
             Move pm[256]; int pn = pos.gen(pm, GEN_CAPS);
+            // ProbCut is a cutoff search: test the most promising captures first.
+            // Selection is cheap here because the capture list is small.
+            for (int i = 0; i < pn; ++i) {
+                int bestIndex = i;
+                int bestScore = std::numeric_limits<int>::min();
+                for (int j = i; j < pn; ++j) {
+                    const int from = mfrom(pm[j]), to = mto(pm[j]);
+                    const int attacker = pos.board[from];
+                    const int victim = mtype(pm[j]) == EP ? PAWN : ptype(pos.board[to]);
+                    int score = PieceValue[victim] * 16
+                        - PieceValue[ptype(attacker)] * 2;
+                    if (victim) score += capHist[attacker][to][victim] / 8;
+                    if (mtype(pm[j]) == PROMO) score += PieceValue[mpromo(pm[j])];
+                    if (score > bestScore) { bestScore = score; bestIndex = j; }
+                }
+                std::swap(pm[i], pm[bestIndex]);
+            }
             for (int i = 0; i < pn; i++) {
                 Move m = pm[i];
                 if (m == excluded || !pos.legal(m) || !pos.see_ge(m, pb - eval)) continue;
