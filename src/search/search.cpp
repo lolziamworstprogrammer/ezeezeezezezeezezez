@@ -793,10 +793,19 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
             r -= ttPv;
             r -= inCheck;
 
-            // History-based adjustments
+            // History-based adjustments. Strong positive history earns a
+            // smaller reduction; consistently poor quiet moves are reduced a
+            // little more. Keep the adjustment bounded and conservative.
             if (quiet) {
                 r -= histScore / 5500;
+                if (histScore > 7000) r--;
+                else if (histScore < -7000) r++;
             }
+
+            // When root evaluations have been volatile, search less
+            // aggressively: the current position is less predictable.
+            if (EvalInstability > 0.55 && quiet)
+                r -= 1;
 
             // Additional protection for promising moves
             if (moveCount == 2 && PV)
@@ -891,8 +900,14 @@ void Thread::iterate() {
         for (pvIdx = 0; pvIdx < multiPV && !Stop; pvIdx++) {
             selDepth = 0;
             Value prev = rootMoves[pvIdx].prev == -INF ? 0 : rootMoves[pvIdx].prev;
-            Value delta = 17, alpha = -INF, beta = INF;
-            if (rootDepth >= 5) { alpha = std::max(prev - delta, -INF); beta = std::min(prev + delta, INF); }
+            Value delta = 17
+                + (stability < 2 ? 14 : stability < 4 ? 7 : 0)
+                + (Value)std::lround(EvalInstability * 24.0);
+            Value alpha = -INF, beta = INF;
+            if (rootDepth >= 5) {
+                alpha = std::max(prev - delta, -INF);
+                beta = std::min(prev + delta, INF);
+            }
             while (true) {
                 Value v = search<true>(alpha, beta, rootDepth, 0, false);
                 std::stable_sort(rootMoves.begin() + pvIdx, rootMoves.end(), [](const RootMove& a, const RootMove& b) { return a.score > b.score || (a.score == b.score && a.prev > b.prev); });
