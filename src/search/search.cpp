@@ -645,6 +645,22 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
         }
     }
     if (inCheck && !moves) return -MATE + ply;
+    // Qsearch only generates captures outside check. If none are legal, test
+    // quiet moves before accepting stand-pat: a stalemate is a draw, not an
+    // ordinary static evaluation.
+    if (!inCheck && !moves) {
+        Move allMoves[256];
+        const int n = pos.gen(allMoves, GEN_ALL);
+        bool hasLegalMove = false;
+        for (int i = 0; i < n; ++i) {
+            if (pos.legal(allMoves[i])) {
+                hasLegalMove = true;
+                break;
+            }
+        }
+        if (!hasLegalMove)
+            return 0;
+    }
     TT.store(tte, key, best, NONE, 0, best >= beta ? B_LOWER : (PV && bestMove) ? B_EXACT : B_UPPER, false, bestMove, ply);
     return best;
 }
