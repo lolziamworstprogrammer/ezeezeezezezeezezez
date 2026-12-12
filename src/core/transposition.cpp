@@ -94,7 +94,7 @@ int OptHash = 64, OptThreads = 1, OptMultiPV = 1, OptOverhead = 30, OptSyzProbeD
 bool OptPonder = true;
 bool OptAdaptiveTime = true;
 double SearchComplexity = 0.5; // root-position estimate in [0, 1]
-double EvalInstability = 0.0;
+std::atomic<double> EvalInstability{ 0.0 };
 Value PreviousRootEval = 0;
 bool HasPreviousRootEval = false;
 bool QuietSearchOutput = false; // suppress per-move UCI output during native SPSA self-play
