@@ -216,6 +216,9 @@ struct Thread {
     int id;
     Position pos;
     std::atomic<U64> nodes{ 0 };
+    // Per-iteration search-order diagnostics; thread-local to avoid hot-loop atomics.
+    U64 diagSearchNodes = 0, diagMovesSearched = 0;
+    U64 diagBetaCutoffs = 0, diagFirstMoveCutoffs = 0, diagTTMoveCutoffs = 0;
     int rootDepth = 0, completedDepth = 0, selDepth = 0, pvIdx = 0;
     std::vector<RootMove> rootMoves;
     int16_t hist[2][64][64];
@@ -454,6 +457,15 @@ void Thread::check_limits() {
 
 void Thread::print_info(int depth) {
     if (QuietSearchOutput) return;
+    U64 searchNodes = 0, movesSearched = 0, betaCutoffs = 0;
+    U64 firstMoveCutoffs = 0, ttMoveCutoffs = 0;
+    for (const auto& t : Threads) {
+        searchNodes += t->diagSearchNodes;
+        movesSearched += t->diagMovesSearched;
+        betaCutoffs += t->diagBetaCutoffs;
+        firstMoveCutoffs += t->diagFirstMoveCutoffs;
+        ttMoveCutoffs += t->diagTTMoveCutoffs;
+    }
     i64 el = std::max<i64>(1, now_ms() - StartTime);
     U64 n = total_nodes();
     size_t cnt = std::min<size_t>(OptMultiPV, rootMoves.size());
@@ -467,6 +479,15 @@ void Thread::print_info(int depth) {
         for (Move m : rm.pv) s += " " + move_str(m);
         puts(s.c_str());
     }
+    printf("info string searchstats depth %d nodes %llu moves %llu avg_moves_per_node %.3f beta_cutoffs %llu first_move_cutoffs %llu first_move_rate %.2f%% tt_move_cutoffs %llu\\n",
+        depth,
+        (unsigned long long)searchNodes,
+        (unsigned long long)movesSearched,
+        searchNodes ? (double)movesSearched / (double)searchNodes : 0.0,
+        (unsigned long long)betaCutoffs,
+        (unsigned long long)firstMoveCutoffs,
+        betaCutoffs ? 100.0 * (double)firstMoveCutoffs / (double)betaCutoffs : 0.0,
+        (unsigned long long)ttMoveCutoffs);
     fflush(stdout);
 }
 void update_capture_history(
@@ -577,6 +598,7 @@ template <bool PV> Value Thread::qsearch(Value alpha, Value beta, int ply) {
 template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int ply, bool cutNode) {
     const bool root = ply == 0;
     if (depth <= 0) return qsearch<PV>(alpha, beta, ply);
+    ++diagSearchNodes;
     pvl[ply] = ply;
     if ((nodes.fetch_add(1, std::memory_order_relaxed) & 1023) == 0) check_limits();
     if (Stop.load(std::memory_order_relaxed)) return 0;
@@ -683,6 +705,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         if (m == excluded) continue;
         if (!pos.legal(m)) continue;
         moveCount++;
+        ++diagMovesSearched;
         int f = mfrom(m), t = mto(m), pc = pos.board[f];
         bool capture = pos.board[t] || mtype(m) == EP, promo = mtype(m) == PROMO;
         bool quiet = !capture && !promo;
@@ -772,7 +795,12 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
             if (v > alpha) {
                 bestMove = m;
                 if (PV) { pvt[ply][ply] = m; for (int k = ply + 1; k < pvl[ply + 1]; k++) pvt[ply][k] = pvt[ply + 1][k]; pvl[ply] = std::max(pvl[ply + 1], ply + 1); }
-                if (v >= beta) break;
+                if (v >= beta) {
+                    ++diagBetaCutoffs;
+                    if (moveCount == 1) ++diagFirstMoveCutoffs;
+                    if (m == ttMove) ++diagTTMoveCutoffs;
+                    break;
+                }
                 alpha = v;
             }
         }
@@ -810,6 +838,8 @@ void Thread::iterate() {
     int multiPV = (int)std::min<size_t>(OptMultiPV, rootMoves.size());
     int stability = 0; Move lastBest = 0;
     for (rootDepth = 1; rootDepth <= maxDepth && !Stop; rootDepth++) {
+        diagSearchNodes = diagMovesSearched = 0;
+        diagBetaCutoffs = diagFirstMoveCutoffs = diagTTMoveCutoffs = 0;
         // Full lazy SMP: helper threads wait for the main thread to reach the
         // current depth before starting it, so no helper races ahead of the
         // leader and wastes work on depths the main thread hasn't finished.
