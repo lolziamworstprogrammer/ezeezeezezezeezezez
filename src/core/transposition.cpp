@@ -54,7 +54,8 @@ struct TTable {
             if ((k ^ d) == key && d) {
                 o.move = (Move)d; o.score = from_tt((int16_t)(d >> 16), ply); o.eval = (int16_t)(d >> 32); o.depth = (d >> 48) & 255;
                 int gb = d >> 56; o.bound = gb & 3; o.pv = gb & 4;
-                if ((unsigned)(gb >> 3) != (gen & 31)) { U64 nd = (d & 0x00FFFFFFFFFFFFFFULL) | ((U64)((gb & 7) | ((gen & 31) << 3)) << 56); c.e[i].d.store(nd, std::memory_order_relaxed); c.e[i].k.store(key ^ nd, std::memory_order_relaxed); }
+                // Keep the generation from the last store. Refreshing it on
+                // every probe caused two extra atomic writes on every aged hit.
                 return true;
             }
         }
