@@ -479,7 +479,7 @@ void Thread::print_info(int depth) {
         for (Move m : rm.pv) s += " " + move_str(m);
         puts(s.c_str());
     }
-    printf("info string searchstats depth %d nodes %llu moves %llu avg_moves_per_node %.3f beta_cutoffs %llu first_move_cutoffs %llu first_move_rate %.2f%% tt_move_cutoffs %llu\\n",
+    printf("info string searchstats depth %d nodes %llu moves %llu avg_moves_per_node %.3f beta_cutoffs %llu first_move_cutoffs %llu first_move_rate %.2f%% tt_move_cutoffs %llu\n",
         depth,
         (unsigned long long)searchNodes,
         (unsigned long long)movesSearched,
@@ -798,7 +798,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
                 if (v >= beta) {
                     ++diagBetaCutoffs;
                     if (moveCount == 1) ++diagFirstMoveCutoffs;
-                    if (m == ttMove) ++diagTTMoveCutoffs;
+                    if (!root && m == ttMove) ++diagTTMoveCutoffs;
                     break;
                 }
                 alpha = v;
