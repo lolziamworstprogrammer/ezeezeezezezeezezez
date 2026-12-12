@@ -67,65 +67,72 @@ static void mcts_expand(
 
     if (root) {
         std::vector<std::pair<Move, float>> moves;
-        std::vector<double> scores;
+        std::vector<double> scores(rootMoves.size(), 0.0);
+        std::vector<size_t> candidateOrder(rootMoves.size());
 
         moves.reserve(rootMoves.size());
-        scores.reserve(rootMoves.size());
 
-        double maxScore = -1e100;
+        // Stage 1: cheaply evaluate every legal root move with NNUE.
+        // Scores are stored from the root side's perspective.
+        for (size_t i = 0; i < rootMoves.size(); ++i) {
+            worker.pos.copy_from(pos);
+            worker.pos.do_move(rootMoves[i].move);
+            scores[i] = -(double)worker.pos.evaluate() * 100.0 / PAWN_CP;
+            candidateOrder[i] = i;
+        }
 
-        // Score each root move with a bounded shallow PVS search.
-        for (const RootMove& rm : rootMoves) {
-            double score = mcts_pvs_prior(
-                worker, pos, rm.move, 3
-            );
+        // Stage 2: only spend PVS work on the strongest NNUE candidates.
+        std::stable_sort(
+            candidateOrder.begin(),
+            candidateOrder.end(),
+            [&](size_t a, size_t b) { return scores[a] > scores[b]; }
+        );
 
+        const size_t candidateCount = std::min<size_t>(
+            rootMoves.size(),
+            std::clamp<size_t>((rootMoves.size() + 3) / 4, 4, 6)
+        );
+
+        // Stage 3: replace the cheap estimate with a genuine shallow PVS
+        // score for each selected candidate. Check the shared MCTS deadline
+        // before every search so unsearched moves keep their NNUE estimate.
+        size_t pvsScored = 0;
+        for (size_t j = 0; j < candidateCount; ++j) {
             if (Stop.load(std::memory_order_relaxed) ||
                 (deadline && now_ms() >= deadline))
                 break;
 
-            scores.push_back(score);
-            maxScore = std::max(maxScore, score);
+            const size_t index = candidateOrder[j];
+            scores[index] = mcts_pvs_prior(
+                worker, pos, rootMoves[index].move, 3
+            );
+            ++pvsScored;
         }
 
-        // Convert the NNUE scores into normalized softmax priors.
+        // Stage 4: blend the verified PVS scores with NNUE fallback scores
+        // by feeding both through one root-perspective softmax distribution.
+        double maxScore = *std::max_element(scores.begin(), scores.end());
         double total = 0.0;
 
-        for (size_t i = 0; i < scores.size(); ++i) {
-            double exponent = std::clamp(
+        for (size_t i = 0; i < rootMoves.size(); ++i) {
+            const double exponent = std::clamp(
                 (scores[i] - maxScore) / 180.0,
                 -10.0,
                 0.0
             );
-
-            float prior = (float)std::exp(exponent);
-
+            const float prior = (float)std::exp(exponent);
             moves.emplace_back(rootMoves[i].move, prior);
             total += prior;
         }
 
-        // Normalize the probabilities.
         if (total > 0.0) {
             for (auto& entry : moves)
                 entry.second = (float)(entry.second / total);
         }
 
-        // If PVS was interrupted, retain the remaining legal moves.
-        for (size_t i = moves.size(); i < rootMoves.size(); ++i) {
-            moves.emplace_back(
-                rootMoves[i].move,
-                1.0f
-            );
-        }
-
-        float fallbackTotal = 0.0f;
-        for (const auto& entry : moves)
-            fallbackTotal += entry.second;
-
-        if (fallbackTotal > 0.0f) {
-            for (auto& entry : moves)
-                entry.second /= fallbackTotal;
-        }
+        if (!QuietSearchOutput)
+            printf("info string StockZero MCTS priors: NNUE %zu moves, PVS %zu/%zu candidates\\n",
+                rootMoves.size(), pvsScored, candidateCount);
 
         node.unexpanded = std::move(moves);
     }
