@@ -186,16 +186,7 @@ static double mcts_leaf_value(
     // Detect every terminal position, not only checkmate. A stalemate is
     // also terminal and must score as a draw rather than receiving an NNUE
     // evaluation that may incorrectly reward the side with extra material.
-    Move moves[256];
-    const int n = pos.gen(moves, GEN_ALL);
-    bool hasLegalMove = false;
-    for (int i = 0; i < n; ++i) {
-        if (pos.legal(moves[i])) {
-            hasLegalMove = true;
-            break;
-        }
-    }
-    if (!hasLegalMove) {
+    if (!has_legal_move(pos)) {
         if (!pos.in_check())
             return 0.0;
         return pos.side == rootSide ? -1.0 : 1.0;
