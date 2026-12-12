@@ -109,8 +109,8 @@ static void mcts_expand(
             ++pvsScored;
         }
 
-        // Stage 4: blend the verified PVS scores with NNUE fallback scores
-        // by feeding both through one root-perspective softmax distribution.
+        // Stage 4: use PVS scores for searched candidates and retain NNUE
+        // scores for every other move, then normalize the full move set.
         double maxScore = *std::max_element(scores.begin(), scores.end());
         double total = 0.0;
 
