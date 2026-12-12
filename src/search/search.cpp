@@ -705,7 +705,6 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         if (m == excluded) continue;
         if (!pos.legal(m)) continue;
         moveCount++;
-        ++diagMovesSearched;
         int f = mfrom(m), t = mto(m), pc = pos.board[f];
         bool capture = pos.board[t] || mtype(m) == EP, promo = mtype(m) == PROMO;
         bool quiet = !capture && !promo;
@@ -741,6 +740,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
         else if (givesCheck) ext = 1;
         newDepth += ext;
 
+        ++diagMovesSearched; // Count only moves that survive pruning and enter search.
         ss[ply].cur = m; ss[ply].cont = cont[pc][t];
         PREFETCH(&TT.at(pos.key_after(m)));
         pos.do_move(m);
