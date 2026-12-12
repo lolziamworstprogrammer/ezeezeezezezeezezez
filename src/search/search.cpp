@@ -225,6 +225,8 @@ struct Thread {
     // Per-iteration search-order diagnostics; thread-local to avoid hot-loop atomics.
     U64 diagSearchNodes = 0, diagMovesSearched = 0;
     U64 diagBetaCutoffs = 0, diagFirstMoveCutoffs = 0, diagTTMoveCutoffs = 0;
+    U64 diagLmpPrunes = 0, diagHistoryPrunes = 0, diagFutilityPrunes = 0;
+    U64 diagSeePrunes = 0, diagHistoryProtected = 0;
     // Thread-local qsearch counters: no atomics in the recursive hot path.
     U64 qsNodes = 0, qsEvals = 0, qsTTHits = 0, qsTTCutoffs = 0;
     U64 qsDeltaPrunes = 0, qsSEEPrunes = 0, qsIllegalMoves = 0;
@@ -504,6 +506,8 @@ void Thread::print_info(int depth) {
     if (QuietSearchOutput) return;
     U64 searchNodes = 0, movesSearched = 0, betaCutoffs = 0;
     U64 firstMoveCutoffs = 0, ttMoveCutoffs = 0;
+    U64 lmpPrunes = 0, historyPrunes = 0, futilityPrunes = 0;
+    U64 seePrunes = 0, historyProtected = 0;
     U64 qNodes = 0, qEvals = 0, qTTHits = 0, qTTCutoffs = 0;
     U64 qDelta = 0, qSEE = 0, qIllegal = 0, qMoves = 0, qEvasions = 0;
     for (const auto& t : Threads) {
@@ -521,6 +525,11 @@ void Thread::print_info(int depth) {
         betaCutoffs += t->diagBetaCutoffs;
         firstMoveCutoffs += t->diagFirstMoveCutoffs;
         ttMoveCutoffs += t->diagTTMoveCutoffs;
+        lmpPrunes += t->diagLmpPrunes;
+        historyPrunes += t->diagHistoryPrunes;
+        futilityPrunes += t->diagFutilityPrunes;
+        seePrunes += t->diagSeePrunes;
+        historyProtected += t->diagHistoryProtected;
     }
     i64 el = std::max<i64>(1, now_ms() - StartTime);
     U64 n = total_nodes();
@@ -544,6 +553,10 @@ void Thread::print_info(int depth) {
         (unsigned long long)firstMoveCutoffs,
         betaCutoffs ? 100.0 * (double)firstMoveCutoffs / (double)betaCutoffs : 0.0,
         (unsigned long long)ttMoveCutoffs);
+    printf("info string pruning depth %d lmp %llu history %llu futility %llu see %llu history_protected %llu\n",
+        depth, (unsigned long long)lmpPrunes, (unsigned long long)historyPrunes,
+        (unsigned long long)futilityPrunes, (unsigned long long)seePrunes,
+        (unsigned long long)historyProtected);
     printf("info string qsearchstats depth %d nodes %llu evals %llu tt_hits %llu tt_cutoffs %llu delta_prunes %llu see_prunes %llu illegal %llu searched %llu check_evasions %llu\n",
         depth, (unsigned long long)qNodes, (unsigned long long)qEvals,
         (unsigned long long)qTTHits, (unsigned long long)qTTCutoffs,
@@ -806,7 +819,6 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
 
     Value best = -INF; Move bestMove = 0;
     int moveCount = 0, nq = 0, nc = 0; Move quiets[64], caps[32];
-    bool skipQuiets = false;
     MovePicker mp(*this, ply, root ? 0 : ttMove, false);
     size_t rootIdx = pvIdx;
     for (;;) {
@@ -817,7 +829,7 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
             currentRootIndex = rootIdx;
             m = rootMoves[rootIdx++].move;
         }   // root: previous-iteration order
-        else if (!(m = mp.next(skipQuiets))) break;
+        else if (!(m = mp.next())) break;
         if (m == excluded) continue;
         if (!pos.legal(m)) continue;
         moveCount++;
@@ -831,15 +843,42 @@ template <bool PV> Value Thread::search(Value alpha, Value beta, int depth, int 
 
         // Never prune legal evasions: a quiet or losing-looking move may be the only way out of check.
         if (!root && !inCheck && best > -TBWIN_IN_MAX && pos.has_nonpawn(us)) {
-            int lmrDepth = std::max(newDepth - r0 + (improving ? 0 : 0), 0);
-            if (skipQuiets && quiet) continue;
+            const int lmrDepth = std::max(newDepth - r0, 0);
             if (!capture && !givesCheck) {
-                if (!inCheck && moveCount >= (3 + depth * depth) / (2 - improving) && !PV) { skipQuiets = true; if (quiet) continue; }
-                if (!inCheck && lmrDepth < 7 && histScore < -3000 * depth) continue;
-                if (!inCheck && lmrDepth < 8 && eval + OptFutilityBase + 150 * lmrDepth <= alpha && quiet) continue;
-                if (!pos.see_ge(m, -30 * lmrDepth * lmrDepth)) continue;
+                // Coordinate quiet-move pruning: history is the shared signal.
+                // Good history protects a move from LMP and relaxes its other
+                // pruning thresholds; poor history modestly tightens them.
+                const bool historyGood = histScore >= 3000;
+                const int lateMoveThreshold = (3 + depth * depth) / (2 - improving);
+                if (!PV && moveCount >= lateMoveThreshold && !historyGood) {
+                    if (!QuietSearchOutput) ++diagLmpPrunes;
+                    continue;
+                }
+                if (lmrDepth < 7 && histScore < -3000 * depth) {
+                    if (!QuietSearchOutput) ++diagHistoryPrunes;
+                    continue;
+                }
+
+                const int historyFutility = std::clamp(histScore / 32, -100, 100);
+                const int futilityMargin = OptFutilityBase
+                    + 150 * lmrDepth + historyFutility;
+                if (lmrDepth < 8 && eval + futilityMargin <= alpha) {
+                    if (!QuietSearchOutput) ++diagFutilityPrunes;
+                    continue;
+                }
+
+                const int historySee = std::clamp(histScore / 64, -80, 80);
+                const int seeThreshold = -30 * lmrDepth * lmrDepth - historySee;
+                if (!pos.see_ge(m, seeThreshold)) {
+                    if (!QuietSearchOutput) ++diagSeePrunes;
+                    continue;
+                }
+                if (historyGood && !QuietSearchOutput) ++diagHistoryProtected;
             }
-            else if (!pos.see_ge(m, -190 * depth)) continue;
+            else if (!pos.see_ge(m, -190 * depth)) {
+                if (!QuietSearchOutput) ++diagSeePrunes;
+                continue;
+            }
         }
 
         int ext = 0;
@@ -984,6 +1023,8 @@ void Thread::iterate() {
     for (rootDepth = 1; rootDepth <= maxDepth && !Stop; rootDepth++) {
         diagSearchNodes = diagMovesSearched = 0;
         diagBetaCutoffs = diagFirstMoveCutoffs = diagTTMoveCutoffs = 0;
+        diagLmpPrunes = diagHistoryPrunes = diagFutilityPrunes = 0;
+        diagSeePrunes = diagHistoryProtected = 0;
         qsNodes = qsEvals = qsTTHits = qsTTCutoffs = 0;
         qsDeltaPrunes = qsSEEPrunes = qsIllegalMoves = 0;
         qsMovesSearched = qsCheckEvasions = 0;
