@@ -582,7 +582,7 @@ struct Position
             v = (v * 9 + hce) / 10;
         }
 
-        const int correction = correctionHistory[side][s.key & 16383];
+        const int correction = correctionHistory[side][s.key & 16383].load(std::memory_order_relaxed);
         v += correction / 64;
         v = v * (200 - s.rule50) / 200;
 
